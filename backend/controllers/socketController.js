@@ -1,0 +1,105 @@
+const { generateLiveResponse, analyzeScreenContent } = require('../utils/ai');
+
+// Store active interview sessions
+// Map<socketId, { context: Object, history: Array }>
+const sessions = new Map();
+
+module.exports = (io) => {
+    io.on('connection', (socket) => {
+        console.log(`Client connected: ${socket.id}`);
+
+        // Initialize session
+        socket.on('start_interview', async (data) => {
+            const { resumeText, jobRole, studentName } = data;
+            console.log(`Starting interview for ${studentName} (${jobRole})`);
+
+            sessions.set(socket.id, {
+                context: { resumeText, jobRole, studentName },
+                history: [],
+                startTime: Date.now()
+            });
+
+            // Send initial greeting
+            const greeting = `Hello ${studentName}, I'm your AI interviewer for the ${jobRole} position. I've reviewed your resume. Shall we begin with a brief introduction?`;
+
+            // Add to history
+            const session = sessions.get(socket.id);
+            session.history.push({ role: 'assistant', content: greeting });
+
+            socket.emit('ai_response', {
+                text: greeting,
+                audio: null // TODO: Add TTS generation here later
+            });
+        });
+
+        // Handle user speech (transcribed text)
+        socket.on('user_audio_text', async (data) => {
+            const { text } = data;
+            const session = sessions.get(socket.id);
+
+            if (!session) {
+                return socket.emit('error', { message: 'Session not found' });
+            }
+
+            console.log(`User (${socket.id}): ${text}`);
+
+            // Add user message to history
+            session.history.push({ role: 'user', content: text });
+
+            try {
+                // Generate AI response
+                const aiResponse = await generateLiveResponse(session.history, session.context);
+
+                // Add AI response to history
+                session.history.push({ role: 'assistant', content: aiResponse });
+
+                socket.emit('ai_response', {
+                    text: aiResponse,
+                    audio: null
+                });
+
+            } catch (error) {
+                console.error('AI Generation Error:', error);
+                socket.emit('error', { message: 'Failed to generate response' });
+            }
+        });
+
+        // Handle screen sharing checks
+        socket.on('screen_frame', async (data) => {
+            const { imageBase64 } = data; // frame from canvas
+
+            try {
+                const analysis = await analyzeScreenContent(imageBase64);
+                socket.emit('screen_analysis', {
+                    feedback: analysis
+                });
+            } catch (error) {
+                console.error('Screen Analysis Error:', error);
+            }
+        });
+
+        // End interview and generate report
+        socket.on('end_interview', () => {
+            const session = sessions.get(socket.id);
+            if (session) {
+                console.log(`Ending interview for ${socket.id}`);
+
+                // Generate detailed report (Mock logic for now, can be expanded)
+                const report = {
+                    duration: Math.floor((Date.now() - session.startTime) / 1000),
+                    messageCount: session.history.length,
+                    feedback: "Good engagement. Technical answers were accurate.", // TODO: Generate via AI
+                    history: session.history
+                };
+
+                socket.emit('interview_report', report);
+                sessions.delete(socket.id);
+            }
+        });
+
+        socket.on('disconnect', () => {
+            console.log(`Client disconnected: ${socket.id}`);
+            sessions.delete(socket.id);
+        });
+    });
+};

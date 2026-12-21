@@ -1,0 +1,832 @@
+import React, { useEffect, useState, useRef } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import io from 'socket.io-client';
+import AIAvatar from '../components/AIAvatar';
+import db from '../utils/db';
+
+const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
+
+const LiveInterview = () => {
+    const location = useLocation();
+    const navigate = useNavigate();
+    const { jobRole, resumeText, duration } = location.state || {};
+
+    const [socket, setSocket] = useState(null);
+    const [isConnected, setIsConnected] = useState(false);
+
+    // Audio Debugging State (Hoisted)
+    const [audioDevices, setAudioDevices] = useState([]);
+    const [selectedAudioDevice, setSelectedAudioDevice] = useState('');
+    const [audioLevel, setAudioLevel] = useState(0);
+    const audioContextRef = useRef(null);
+    const analyserRef = useRef(null);
+    const requestAnimationFrameRef = useRef(null);
+
+    // Lobby State
+    const [isLobby, setIsLobby] = useState(true);
+
+    // Media State
+    const [micOn, setMicOn] = useState(false);
+    const [camOn, setCamOn] = useState(false);
+    const [isScreenSharing, setIsScreenSharing] = useState(false);
+
+    // Timer
+    const [timeLeft, setTimeLeft] = useState((duration || 15) * 60); // Use passed duration or default 15
+
+    // AI State
+    const [aiState, setAiState] = useState('idle'); // idle, listening, speaking
+    const [currentTranscript, setCurrentTranscript] = useState('');
+    const [aiResponseText, setAiResponseText] = useState('');
+    const silenceTimerRef = useRef(null);
+
+    const userVideoRef = useRef(null);
+    const screenShareRef = useRef(null);
+    const recognitionRef = useRef(null);
+
+    const [subtitle, setSubtitle] = useState({ text: '', type: '' });
+    const streamRef = useRef(null); // Persist stream across re-renders
+
+    // Audio Analysis State
+    const [showMicWarning, setShowMicWarning] = useState(false);
+    const micWarningTimerRef = useRef(null);
+
+    // Mic Test (Lobby)
+    const [isTestingMic, setIsTestingMic] = useState(false);
+    const [testResult, setTestResult] = useState(null); // { success: bool, text: string }
+
+    // Audio Debugging State
+    // Audio Debugging State (Removed Duplicate)
+
+    const [mediaError, setMediaError] = useState(null);
+
+    // 1. Initialize User Media (Cam/Mic) for Lobby
+    useEffect(() => {
+        // Enumerate Devices (Simplified - Show All to debug)
+        const getDevices = async () => {
+            try {
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const audioInputs = devices.filter(device => device.kind === 'audioinput');
+                setAudioDevices(audioInputs);
+
+                // Validate selected device - if current selection isn't in list, select default
+                const currentExists = audioInputs.find(d => d.deviceId === selectedAudioDevice);
+                if (!currentExists || !selectedAudioDevice) {
+                    const defaultDev = audioInputs.find(d => d.deviceId === 'default');
+                    setSelectedAudioDevice(defaultDev ? defaultDev.deviceId : (audioInputs[0]?.deviceId || ''));
+                }
+            } catch (err) {
+                console.error("Error enumerating devices:", err);
+                setMediaError("Could not list audio devices.");
+            }
+        };
+        getDevices();
+
+        // Listen for device changes (plugging in headset)
+        navigator.mediaDevices.ondevicechange = getDevices;
+
+        return () => {
+            // Cleanup media on unmount
+            if (streamRef.current) {
+                streamRef.current.getTracks().forEach(t => t.stop());
+            }
+            if (audioContextRef.current) {
+                audioContextRef.current.close();
+            }
+            if (requestAnimationFrameRef.current) {
+                cancelAnimationFrame(requestAnimationFrameRef.current);
+            }
+        };
+    }, []);
+
+    // Re-initialize media when device changes or invalid
+    useEffect(() => {
+        if (selectedAudioDevice) {
+            startMediaPreview();
+        }
+    }, [selectedAudioDevice]);
+
+    // Re-attach stream to video element whenever view changes (Lobby <-> Active)
+    useEffect(() => {
+        if (userVideoRef.current && streamRef.current) {
+            userVideoRef.current.srcObject = streamRef.current;
+            userVideoRef.current.muted = true; // Always mute local video to prevent echo
+        }
+    }, [isLobby, camOn]);
+
+    const startMediaPreview = async () => {
+        setMediaError(null); // Reset error
+        try {
+            // Stop previous tracks
+            if (streamRef.current) {
+                streamRef.current.getTracks().forEach(t => t.stop());
+            }
+
+            const constraints = {
+                video: true,
+                audio: selectedAudioDevice ? { deviceId: { exact: selectedAudioDevice } } : true
+            };
+
+            console.log("Requesting media with constraints:", constraints);
+            const stream = await navigator.mediaDevices.getUserMedia(constraints);
+            streamRef.current = stream;
+
+            if (userVideoRef.current) {
+                userVideoRef.current.srcObject = stream;
+                userVideoRef.current.muted = true;
+            }
+            setCamOn(true);
+            setMicOn(true);
+
+            // Setup Audio Visualization
+            setupAudioVisualizer(stream);
+
+        } catch (err) {
+            console.error("Media Access Error:", err);
+            setCamOn(false);
+            setMicOn(false);
+
+            // Set friendly error message
+            if (err.name === 'NotAllowedError') {
+                setMediaError("Permission denied. Please allow camera/microphone access in your browser settings.");
+            } else if (err.name === 'NotFoundError') {
+                setMediaError("Device not found. Please check your connection.");
+            } else if (err.name === 'NotReadableError') {
+                setMediaError("Hardware error. Your device might be used by another app.");
+            } else {
+                setMediaError(`Error accessing media: ${err.message}`);
+            }
+        }
+    };
+
+    const setupAudioVisualizer = (stream) => {
+        if (!audioContextRef.current) {
+            audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        const audioContext = audioContextRef.current;
+        if (audioContext.state === 'suspended') {
+            audioContext.resume();
+        }
+
+        const source = audioContext.createMediaStreamSource(stream);
+        const analyser = audioContext.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        analyserRef.current = analyser;
+
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+        const updateLevel = () => {
+            if (!analyserRef.current) return;
+            analyserRef.current.getByteFrequencyData(dataArray);
+            const average = dataArray.reduce((acc, val) => acc + val, 0) / dataArray.length;
+            setAudioLevel(average); // 0-255
+
+            // Check for "Volume High but No Transcript" (Device Mismatch)
+            if (average > 20 && !currentTranscript && aiState === 'listening') {
+                if (!micWarningTimerRef.current) {
+                    micWarningTimerRef.current = setTimeout(() => {
+                        setShowMicWarning(true);
+                    }, 4000); // If distinct talking for 4s with no text result
+                }
+            } else {
+                if (micWarningTimerRef.current) {
+                    clearTimeout(micWarningTimerRef.current);
+                    micWarningTimerRef.current = null;
+                }
+                if (currentTranscript) setShowMicWarning(false); // Clear if text appears
+            }
+
+            requestAnimationFrameRef.current = requestAnimationFrame(updateLevel);
+        };
+        updateLevel();
+    };
+
+    // Test Mic Function (Lobby)
+    const handleTestMic = () => {
+        if (!('webkitSpeechRecognition' in window)) {
+            alert("Speech Recognition not supported in this browser.");
+            return;
+        }
+        setIsTestingMic(true);
+        setTestResult(null);
+
+        const recognition = new window.webkitSpeechRecognition();
+        recognition.lang = 'en-US';
+        recognition.continuous = false;
+        recognition.interimResults = false;
+
+        recognition.onresult = (event) => {
+            const text = event.results[0][0].transcript;
+            setTestResult({ success: true, text: text });
+            setIsTestingMic(false);
+        };
+
+        recognition.onerror = (event) => {
+            console.error("Speech Recognition Error:", event.error);
+            let errorMsg = "No speech detected.";
+            if (event.error === 'not-allowed') errorMsg = "Microphone permission denied.";
+            if (event.error === 'no-speech') errorMsg = "No audio detected. Check Input Connection.";
+            if (event.error === 'audio-capture') errorMsg = "No microphone found.";
+            if (event.error === 'network') errorMsg = "Network error (Speech API).";
+
+            setTestResult({ success: false, text: errorMsg, code: event.error });
+            setIsTestingMic(false);
+        };
+
+        recognition.onend = () => {
+            // If we didn't get a result yet (silence)
+            setTimeout(() => {
+                setIsTestingMic(prev => {
+                    if (prev) { // If still testing (means no result event fired)
+                        setTestResult({ success: false, text: "No speech detected (Timeout).", code: 'timeout' });
+                        return false;
+                    }
+                    return prev;
+                });
+            }, 500);
+        };
+
+        recognition.start();
+
+        // Timeout 5s
+        setTimeout(() => {
+            if (isTestingMic) {
+                recognition.stop();
+            }
+        }, 5000);
+    };
+
+    // 2. Join Interview Handler
+    const handleJoinInterview = () => {
+        const currentUser = db.getCurrentUser();
+        if (!currentUser || !jobRole) {
+            navigate('/dashboard');
+            return;
+        }
+
+        const newSocket = io(ENDPOINT);
+        setSocket(newSocket);
+        setIsLobby(false); // Switch to Active View
+
+        newSocket.on('connect', () => {
+            console.log("Socket connected:", newSocket.id);
+            setIsConnected(true);
+            newSocket.emit('start_interview', {
+                studentName: currentUser.name || "Candidate",
+                jobRole: jobRole,
+                resumeText: resumeText || "No resume provided."
+            });
+        });
+
+        newSocket.on('ai_response', (data) => {
+            setAiState('speaking');
+            setAiResponseText(data.text);
+            speakResponse(data.text);
+        });
+
+        newSocket.on('interview_report', (report) => {
+            console.log("Interview Ended:", report);
+            // Save & Redirect (Logic from previous fix)
+            const feedbackData = {
+                overall_score: 8,
+                overall_summary: report.feedback || "Live interview session completed.",
+                hiring_status: "Pending Review",
+                question_reviews: report.history
+                    .filter(m => m.role === 'assistant')
+                    .map((m, i) => ({
+                        question: m.content || "Question " + (i + 1),
+                        user_answer: report.history[report.history.indexOf(m) + 1]?.content || "(No Answer)",
+                        feedback: "Live session summary.",
+                        rating: 8,
+                        improved_answer: "Detailed report available in history."
+                    }))
+            };
+
+            db.saveInterview({
+                role: jobRole || "Live Interview",
+                feedback: feedbackData,
+                questions: report.history.filter(m => m.role === 'assistant').map(m => ({ question: m.content })),
+                answers: report.history.filter(m => m.role === 'user').map(m => ({ userAnswer: m.content })),
+                duration: report.duration,
+                type: "Live Video"
+            });
+
+            navigate('/interview', { state: { feedback: feedbackData, role: jobRole || "Live Interview" } });
+        });
+    };
+
+    // 3. Indian TTS Implementation
+    const speakResponse = (text) => {
+        if ('speechSynthesis' in window) {
+            // Stop listening while AI speaks to avoid hearing itself
+            if (recognitionRef.current) recognitionRef.current.stop();
+
+            speechSynthesis.cancel();
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.rate = 1.0;
+
+            const voices = speechSynthesis.getVoices();
+            const indianVoice = voices.find(v => v.lang.includes('en-IN') || v.name.includes('India') || v.name.includes('Rishi'));
+            const googleVoice = voices.find(v => v.name.includes('Google US English'));
+
+            if (indianVoice) utterance.voice = indianVoice;
+            else if (googleVoice) utterance.voice = googleVoice;
+
+            setSubtitle({ text: text, type: 'ai' });
+
+            utterance.onend = () => {
+                setAiState('idle');
+                setSubtitle({ text: '', type: '' });
+                // Automatically resume listening after AI finishes
+                if (micOn && recognitionRef.current) {
+                    try { recognitionRef.current.start(); } catch (e) { /* Already started */ }
+                }
+            };
+
+            speechSynthesis.speak(utterance);
+        } else {
+            console.warn("TTS not supported");
+            setAiState('idle');
+        }
+    };
+
+    // 4. Web Speech API (STT) & Silence Detection
+    useEffect(() => {
+        if (isLobby) return; // Don't run this in Lobby
+
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (SpeechRecognition) {
+            const recognition = new SpeechRecognition();
+            recognition.continuous = false;
+            recognition.interimResults = true;
+            recognition.lang = 'en-US'; // Ideally 'en-IN' but US is often more accurate for general recognition
+
+            recognition.onstart = () => {
+                setAiState('listening');
+                resetSilenceTimer();
+            };
+
+            recognition.onresult = (event) => {
+                const transcript = Array.from(event.results)
+                    .map(result => result[0])
+                    .map(result => result.transcript)
+                    .join('');
+
+                setCurrentTranscript(transcript);
+                setSubtitle({ text: transcript, type: 'user' }); // Live subtitles
+                resetSilenceTimer();
+            };
+
+            recognition.onend = () => {
+                // Determine if we should restart listening
+                // If AI is NOT speaking and Mic is ON, we should be listening
+                if (aiState !== 'speaking' && micOn) {
+                    if (currentTranscript.trim().length > 0) {
+                        handleSendAnswer();
+                    } else {
+                        // Just silence, restart listening
+                        try { recognition.start(); } catch (e) { /* ignore */ }
+                    }
+                }
+            };
+
+            recognitionRef.current = recognition;
+        }
+    }, [currentTranscript, socket, isLobby, micOn, aiState]);
+
+    // Silence Nudge Logic
+    const resetSilenceTimer = () => {
+        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+
+        // If user is silent for 8 seconds while "listening", nudge them
+        silenceTimerRef.current = setTimeout(() => {
+            if (aiState === 'listening' && !currentTranscript.trim()) {
+                // Nudge
+                const nudges = ["Are you there?", "I'm listening.", "Take your time, but please let me know your thoughts."];
+                speakResponse(nudges[Math.floor(Math.random() * nudges.length)]);
+                // This will set state to speaking, then idle, then re-trigger listening?
+                // We rely on speakResponse.onEnd to set IDLE.
+            }
+        }, 8000);
+    };
+
+    // Don't interrupt AI
+    const toggleMic = () => {
+        if (micOn) {
+            recognitionRef.current?.stop();
+            setMicOn(false);
+            setAiState('idle');
+            setSubtitle({ text: 'Microphone Muted', type: 'system' });
+            if (streamRef.current) {
+                streamRef.current.getAudioTracks().forEach(t => t.enabled = false);
+            }
+        } else {
+            if (streamRef.current) {
+                streamRef.current.getAudioTracks().forEach(t => t.enabled = true);
+            }
+            setMicOn(true);
+            setSubtitle({ text: 'Microphone Active', type: 'system' });
+            setTimeout(() => setSubtitle({ text: '', type: '' }), 2000);
+
+            try { recognitionRef.current?.start(); } catch (e) { }
+        }
+    };
+
+    // Camera Toggle logic needs to persist stream but toggle track enable/disable
+    const toggleCam = () => {
+        if (streamRef.current) {
+            const videoTrack = streamRef.current.getVideoTracks()[0];
+            if (videoTrack) {
+                videoTrack.enabled = !videoTrack.enabled;
+                setCamOn(videoTrack.enabled);
+            }
+        }
+    };
+
+    const handleSendAnswer = () => {
+        if (!socket) return;
+        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+
+        const textToSend = currentTranscript;
+        // Don't send empty or very short noise
+        if (textToSend.trim().length > 1) {
+            socket.emit('user_audio_text', { text: textToSend });
+            setCurrentTranscript('');
+            setSubtitle({ text: '', type: '' });
+            // AI will respond, causing state -> speaking, which handles the loop
+        } else {
+            // Restart listening if it was just noise
+            try { recognitionRef.current.start(); } catch (e) { }
+        }
+    };
+
+    // 5. Timer
+    useEffect(() => {
+        if (isLobby) return;
+
+        const timer = setInterval(() => {
+            setTimeLeft((prev) => {
+                if (prev <= 1) {
+                    clearInterval(timer);
+                    socket?.emit('end_interview');
+                    return 0;
+                }
+                return prev - 1;
+            });
+        }, 1000);
+        return () => clearInterval(timer);
+    }, [socket, isLobby]);
+
+    const formatTime = (seconds) => {
+        const mins = Math.floor(seconds / 60);
+        const secs = seconds % 60;
+        return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+    };
+
+    // 5. Screen Share
+    const toggleScreenShare = async () => {
+        try {
+            if (!isScreenSharing) {
+                const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+                screenShareRef.current = stream;
+                setIsScreenSharing(true);
+
+                // Show local preview of screen (Optional, but user requested Google Meet style)
+                // For now, we keep the AI visible, but maybe show an indicator
+
+                const track = stream.getVideoTracks()[0];
+                const imageCapture = new ImageCapture(track);
+
+                // Setup interval
+                const intervalId = setInterval(async () => {
+                    if (stream.active) {
+                        try {
+                            const bitmap = await imageCapture.grabFrame();
+                            // Convert to base64 (canvas hack)
+                            const canvas = document.createElement('canvas');
+                            canvas.width = bitmap.width;
+                            canvas.height = bitmap.height;
+                            const ctx = canvas.getContext('2d');
+                            ctx.drawImage(bitmap, 0, 0);
+                            const base64 = canvas.toDataURL('image/jpeg', 0.5);
+
+                            socket.emit('screen_frame', { imageBase64: base64 });
+                        } catch (e) {
+                            console.warn("Frame capture skipped", e);
+                        }
+                    } else {
+                        clearInterval(intervalId);
+                    }
+                }, 5000); // Pulse every 5s
+
+                track.onended = () => {
+                    setIsScreenSharing(false);
+                    clearInterval(intervalId);
+                };
+            } else {
+                // Stop sharing
+                screenShareRef.current.getTracks().forEach(track => track.stop());
+                setIsScreenSharing(false);
+            }
+        } catch (err) {
+            console.error("Screen Share Error:", err);
+        }
+    };
+
+    // --- RENDER ---
+
+    // LOBBY VIEW (Light Theme)
+    if (isLobby) {
+        return (
+            <div className="h-screen bg-gray-50 text-gray-900 flex flex-col items-center justify-center font-display p-6 relative overflow-hidden">
+                {/* Background Blobs (Lighter) */}
+                <div className="absolute top-0 left-0 w-96 h-96 bg-primary/10 rounded-full blur-[100px] pointer-events-none"></div>
+                <div className="absolute bottom-0 right-0 w-96 h-96 bg-purple-500/10 rounded-full blur-[100px] pointer-events-none"></div>
+
+                <div className="w-full max-w-5xl bg-white/80 backdrop-blur-xl rounded-3xl border border-gray-200 p-8 flex flex-col md:flex-row gap-8 z-10 shadow-2xl">
+                    {/* Preview Area */}
+                    <div className="flex-1 flex flex-col gap-4">
+                        <div className="aspect-video bg-gray-100 rounded-2xl overflow-hidden relative shadow-lg border border-gray-200 group">
+                            <video ref={userVideoRef} autoPlay muted className="w-full h-full object-cover transform scale-x-[-1]" />
+                            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-black/40 px-3 py-1.5 rounded-full border border-white/10 z-20 shadow-lg">
+                                <button onClick={toggleMic} className={`p-2 rounded-full transition-all ${micOn ? 'bg-primary text-white' : 'bg-red-500/20 text-red-500 hover:bg-red-500/30'}`}>
+                                    <span className="material-symbols-outlined text-lg">{micOn ? 'mic' : 'mic_off'}</span>
+                                </button>
+                                <button onClick={toggleCam} className={`p-2 rounded-full transition-all ${camOn ? 'bg-primary text-white' : 'bg-red-500/20 text-red-500 hover:bg-red-500/30'}`}>
+                                    <span className="material-symbols-outlined text-lg">{camOn ? 'videocam' : 'videocam_off'}</span>
+                                </button>
+                            </div>
+                            {!camOn && (
+                                <div className="absolute inset-0 flex items-center justify-center bg-gray-100 text-gray-400 flex-col gap-2">
+                                    <span className="material-symbols-outlined text-4xl">videocam_off</span>
+                                    <p>Camera Off</p>
+                                </div>
+                            )}
+                            <div className="absolute top-4 left-4 bg-red-500 px-2 py-0.5 rounded text-[10px] font-bold tracking-widest text-white animate-pulse">
+                                PREVIEW
+                            </div>
+                        </div>
+
+                        {/* Audio Settings & Visualizer */}
+                        <div className="bg-gray-50 rounded-xl p-4 border border-gray-100">
+                            <div className="flex items-center justify-between mb-3">
+                                <label className="text-sm font-bold text-gray-700 flex items-center gap-2">
+                                    <span className="material-symbols-outlined text-lg text-primary">settings_voice</span>
+                                    Select Microphone
+                                </label>
+                                {/* Volume Visualizer */}
+                                <div className="flex items-center gap-2">
+                                    <span className="text-[10px] text-gray-400 uppercase font-bold">Mic Check</span>
+                                    <div className="w-24 h-2 bg-gray-200 rounded-full overflow-hidden">
+                                        <div
+                                            className="h-full bg-green-500 transition-all duration-75"
+                                            style={{ width: `${Math.min(100, (audioLevel / 30) * 100)}%` }}
+                                        />
+                                    </div>
+                                </div>
+                            </div>
+
+                            <select
+                                value={selectedAudioDevice}
+                                onChange={(e) => setSelectedAudioDevice(e.target.value)}
+                                className="w-full bg-white border border-gray-200 text-gray-900 text-sm rounded-lg p-2.5 focus:ring-primary focus:border-primary outline-none shadow-sm"
+                            >
+                                {audioDevices.map((device, idx) => (
+                                    <option key={device.deviceId} value={device.deviceId}>
+                                        {device.label || `Microphone ${idx + 1}`}
+                                    </option>
+                                ))}
+                            </select>
+
+                            {mediaError && (
+                                <div className="mt-2 text-[10px] text-red-600 bg-red-50 p-2 rounded border border-red-100 font-bold flex items-start gap-1">
+                                    <span className="material-symbols-outlined text-sm">warning</span>
+                                    {mediaError}
+                                </div>
+                            )}
+
+                            <p className="text-xs text-gray-500 mt-2 flex items-center gap-1">
+                                <span className="material-symbols-outlined text-sm">info</span>
+                                Pro Tip: Select the "Headset" option, NOT "Headphones".
+                            </p>
+
+                            {/* Test Mic Button */}
+                            <div className="mt-4 pt-4 border-t border-gray-200">
+                                <div className="flex items-center justify-between">
+                                    <button
+                                        onClick={handleTestMic}
+                                        disabled={isTestingMic}
+                                        className={`text-xs font-bold px-3 py-1.5 rounded-lg border transition-all flex items-center gap-2 ${isTestingMic ? 'bg-red-50 text-red-500 border-red-100 animate-pulse' : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'}`}
+                                    >
+                                        <span className="material-symbols-outlined text-base">{isTestingMic ? 'mic' : 'check_circle'}</span>
+                                        {isTestingMic ? 'Listening...' : 'Test AI Voice'}
+                                    </button>
+
+                                    {testResult && (
+                                        <span className={`text-xs font-bold px-2 py-1 rounded ${testResult.success ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                                            {testResult.success ? 'Success' : 'Failed'}
+                                        </span>
+                                    )}
+                                </div>
+                                {testResult && (
+                                    <p className={`text-[10px] mt-2 p-2 rounded border ${testResult.success ? 'bg-green-50 text-green-700 border-green-100' : 'bg-red-50 text-red-700 border-red-100'}`}>
+                                        <strong>{testResult.text}</strong>
+                                        {testResult.code && <span className="block opacity-70 text-[9px] font-mono mt-0.5">Code: {testResult.code}</span>}
+                                        {!testResult.success && (
+                                            <span className="block mt-1 font-bold">
+                                                Visualizer works but AI fails? <br />
+                                                1. Check Windows Default Input.<br />
+                                                2. Try using a Wired Mic to test.<br />
+                                                3. "Hands-Free" profile required for Bluetooth.
+                                            </span>
+                                        )}
+                                    </p>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Info & Join */}
+                    <div className="flex-1 flex flex-col justify-center space-y-8">
+                        <div>
+                            <span className="text-primary font-bold tracking-wider text-xs uppercase mb-2 block">Preparation</span>
+                            <h1 className="text-4xl font-black mb-3 text-gray-900">Setup your Interview</h1>
+                            <p className="text-gray-500 leading-relaxed">Ensure your camera and microphone are working. Find a quiet spot. When you're ready, click Join to meet your AI interviewer.</p>
+                        </div>
+
+                        <div className="space-y-4">
+                            <div className="flex items-center gap-4 p-4 bg-white rounded-2xl border border-gray-100 shadow-sm">
+                                <div className="w-10 h-10 rounded-full bg-blue-50 flex items-center justify-center text-blue-600">
+                                    <span className="material-symbols-outlined">timer</span>
+                                </div>
+                                <div>
+                                    <p className="font-bold text-sm text-gray-900">Duration</p>
+                                    <p className="text-xs text-gray-500">{duration || 15} Minutes Session</p>
+                                </div>
+                            </div>
+                            <div className="flex items-center gap-4 p-4 bg-white rounded-2xl border border-gray-100 shadow-sm">
+                                <div className="w-10 h-10 rounded-full bg-purple-50 flex items-center justify-center text-purple-600">
+                                    <span className="material-symbols-outlined">work</span>
+                                </div>
+                                <div>
+                                    <p className="font-bold text-sm text-gray-900">Target Role</p>
+                                    <p className="text-xs text-gray-500">{jobRole}</p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <button
+                            onClick={handleJoinInterview}
+                            className="w-full py-4 bg-primary hover:bg-primary/90 text-white font-bold text-lg rounded-xl shadow-lg shadow-primary/25 transition-all active:scale-[0.98] flex items-center justify-center gap-2 group"
+                        >
+                            Join Interview Now
+                            <span className="material-symbols-outlined group-hover:translate-x-1 transition-transform">arrow_forward</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        );
+    }
+
+    // ACTIVE INTERVIEW VIEW (Light Theme)
+    return (
+        <div className="h-screen bg-gray-50 text-gray-900 flex flex-col overflow-hidden font-display">
+            {/* Top Bar */}
+            <div className="h-16 border-b border-gray-200 flex items-center justify-between px-6 bg-white/80 backdrop-blur-sm z-30 relative shadow-sm">
+                <div className="flex items-center gap-3">
+                    <div className="w-3 h-3 rounded-full bg-red-500 animate-pulse shadow-[0_0_10px_rgba(239,68,68,0.5)]"></div>
+                    <span className="font-bold tracking-wide text-sm md:text-base text-gray-900">LIVE SESSION</span>
+                    <span className="text-[10px] uppercase bg-gray-100 border border-gray-200 text-gray-600 px-2 py-1 rounded ml-2 font-bold">{jobRole}</span>
+                </div>
+                <div className="font-mono text-xl font-bold text-primary bg-blue-50 px-4 py-1 rounded-lg border border-blue-100 shadow-inner">
+                    {formatTime(timeLeft)}
+                </div>
+            </div>
+
+            {/* Main Content Grid */}
+            <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-4 p-4 md:p-6 relative">
+
+                {/* Left: AI Avatar */}
+                <div className="flex flex-col items-center justify-center bg-white rounded-3xl border border-gray-200 relative overflow-hidden shadow-sm">
+                    {/* removed dark gradients */}
+                    <AIAvatar isSpeaking={aiState === 'speaking'} isListening={aiState === 'listening'} />
+
+                    {/* Captions / Chat Bubble */}
+                    {(aiResponseText || currentTranscript || subtitle.text) && (
+                        <div className="absolute bottom-6 w-[90%] md:w-3/4 flex flex-col gap-2 pointer-events-none z-30">
+                            {/* Subtitles Container */}
+                            <div className={`p-4 rounded-xl backdrop-blur-xl border border-white/40 shadow-xl transition-all duration-300 ${subtitle.type === 'ai' ? 'bg-blue-600/90 self-start text-left text-white' : subtitle.type === 'user' ? 'bg-gray-100/90 self-end text-right text-gray-800' : subtitle.type === 'system' ? 'bg-red-100 self-center text-center text-red-600' : 'opacity-0'}`}>
+                                <p className="font-medium leading-relaxed">
+                                    {subtitle.text || aiResponseText || currentTranscript}
+                                </p>
+                            </div>
+                        </div>
+                    )}
+                </div>
+
+                {/* Right: User Video */}
+                <div className={`flex flex-col items-center justify-center bg-black rounded-3xl border relative overflow-hidden group shadow-inner transition-all duration-300 ${audioLevel > 15 ? 'border-primary shadow-[0_0_20px_rgba(37,99,235,0.3)]' : 'border-gray-800'}`}>
+                    <video
+                        ref={userVideoRef}
+                        autoPlay
+                        muted
+                        className={`w-full h-full object-cover transform scale-x-[-1] transition-opacity duration-500 ${camOn ? 'opacity-100' : 'opacity-0'}`}
+                    />
+                    {!camOn && (
+                        <div className="absolute inset-0 flex items-center justify-center text-gray-500 flex-col gap-2 bg-gray-900">
+                            <span className="material-symbols-outlined text-4xl">videocam_off</span>
+                            <p>Camera Off</p>
+                        </div>
+                    )}
+
+                    {/* Self View Label */}
+                    <div className="absolute top-4 right-4 bg-black/60 backdrop-blur px-3 py-1 rounded-lg text-white text-xs z-10 font-bold tracking-wider border border-white/10">YOU</div>
+
+                    {/* Active Mic Indicator */}
+                    <div className={`absolute bottom-4 left-4 flex items-center gap-2 bg-black/60 backdrop-blur px-3 py-1.5 rounded-full border border-white/10 transition-all duration-200 ${audioLevel > 10 ? 'opacity-100 scale-100' : 'opacity-0 scale-90'}`}>
+                        <div className="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></div>
+                        <div className="flex gap-0.5 items-end h-3">
+                            <div className="w-1 bg-blue-400 rounded-full transition-all duration-75" style={{ height: `${Math.min(100, Math.max(20, audioLevel / 2))}%` }}></div>
+                            <div className="w-1 bg-blue-400 rounded-full transition-all duration-75 delay-75" style={{ height: `${Math.min(100, Math.max(20, audioLevel / 3))}%` }}></div>
+                            <div className="w-1 bg-blue-400 rounded-full transition-all duration-75" style={{ height: `${Math.min(100, Math.max(20, audioLevel / 2))}%` }}></div>
+                        </div>
+                    </div>
+
+                    {/* Troubleshooting Toast */}
+                    {showMicWarning && (
+                        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-3/4 bg-red-900/90 backdrop-blur border border-red-500/50 p-4 rounded-xl text-center z-30 animate-in fade-in zoom-in duration-300">
+                            <div className="text-red-200 font-bold mb-1 flex items-center justify-center gap-2">
+                                <span className="material-symbols-outlined">warning</span> Audio Detected but Ignored
+                            </div>
+                            <p className="text-white/80 text-xs leading-relaxed">
+                                The browser hears you, but the AI doesn't.
+                                <br /><br />
+                                <strong>Fix:</strong> Go to Windows Settings &gt; System &gt; Sound &gt; Input and set your Headset as <u>Default</u>.
+                            </p>
+                        </div>
+                    )}
+
+                    {/* Screen Share Overlay */}
+                    {isScreenSharing && (
+                        <div className="absolute inset-0 bg-background-dark/90 flex flex-col items-center justify-center z-20 backdrop-blur-sm">
+                            <div className="text-green-400 mb-4 animate-bounce">
+                                <span className="material-symbols-outlined text-6xl">screen_share</span>
+                            </div>
+                            <h3 className="text-2xl font-black text-white mb-2">Screen Share Active</h3>
+                            <p className="text-white/60 text-sm max-w-sm text-center">The interviewer is analyzing your screen content in real-time.</p>
+                            <button
+                                onClick={toggleScreenShare}
+                                className="mt-6 px-6 py-2 bg-red-500/10 hover:bg-red-500 text-red-500 hover:text-white border border-red-500/50 rounded-full text-sm font-bold transition-all"
+                            >
+                                Stop Sharing
+                            </button>
+                        </div>
+                    )}
+                </div>
+            </div>
+
+            {/* Bottom Controls */}
+            <div className="h-24 bg-white border-t border-gray-200 flex items-center justify-center gap-6 relative px-8 shadow-[0_-5px_20px_rgba(0,0,0,0.05)]">
+
+                <button
+                    onClick={toggleMic}
+                    className={`p-4 rounded-full transition-all duration-300 flex items-center justify-center shadow-xl ${micOn ? 'bg-primary text-white shadow-primary/25 hover:scale-105' : 'bg-red-100 text-red-500 hover:bg-red-200'}`}
+                    title={micOn ? "Mute" : "Unmute"}
+                >
+                    <span className="material-symbols-outlined !text-2xl">{micOn ? 'mic' : 'mic_off'}</span>
+                </button>
+
+                <button
+                    onClick={toggleCam}
+                    className={`p-4 rounded-full transition-all duration-300 flex items-center justify-center shadow-xl ${camOn ? 'bg-primary text-white hover:scale-105' : 'bg-red-100 text-red-500 hover:bg-red-200'}`}
+                    title={camOn ? "Turn Camera Off" : "Turn Camera On"}
+                >
+                    <span className="material-symbols-outlined !text-2xl">{camOn ? 'videocam' : 'videocam_off'}</span>
+                </button>
+
+                {/* Audio Visualizer (Active View) - Removed in favor of Video Border */}
+
+                <button
+                    onClick={toggleScreenShare}
+                    className={`p-4 rounded-full transition-all duration-300 flex items-center justify-center shadow-xl ${isScreenSharing ? 'bg-green-600 text-white hover:scale-105' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'}`}
+                    title="Share Screen"
+                >
+                    <span className="material-symbols-outlined !text-2xl">{isScreenSharing ? 'stop_screen_share' : 'screen_share'}</span>
+                </button>
+
+                {/* Explicit End Button at Bottom Right */}
+                <button
+                    onClick={() => { socket?.emit('end_interview'); }}
+                    className="absolute right-8 md:px-6 md:py-3 px-4 py-2 rounded-xl bg-red-50 text-red-600 hover:bg-red-100 border border-red-100 transition-all font-bold flex items-center gap-2 group"
+                >
+                    <span className="material-symbols-outlined group-hover:shake">call_end</span>
+                    <span className="hidden md:inline">End Session</span>
+                </button>
+
+            </div>
+        </div>
+    );
+};
+
+export default LiveInterview;
