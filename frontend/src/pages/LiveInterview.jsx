@@ -38,6 +38,13 @@ const LiveInterview = () => {
     const [currentTranscript, setCurrentTranscript] = useState('');
     const [aiResponseText, setAiResponseText] = useState('');
     const silenceTimerRef = useRef(null);
+    const [isEnding, setIsEnding] = useState(false);
+    // Live copies of state for speech and socket callbacks, which otherwise see old values
+    const endingRef = useRef(false);
+    const transcriptRef = useRef('');
+    const speakingRef = useRef(false);
+    const micOnRef = useRef(false);
+    micOnRef.current = micOn;
 
     const userVideoRef = useRef(null);
     const screenShareRef = useRef(null);
@@ -257,6 +264,27 @@ const LiveInterview = () => {
         }, 5000);
     };
 
+    // End the session: stop talking and listening, then wait for the scored report
+    const endInterview = () => {
+        if (!socket?.connected || endingRef.current) return;
+        endingRef.current = true;
+        setIsEnding(true);
+        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+        speechSynthesis.cancel();
+        recognitionRef.current?.stop();
+        // Include an answer the user was still giving
+        if (transcriptRef.current.trim().length > 1) {
+            socket.emit('user_audio_text', { text: transcriptRef.current });
+            transcriptRef.current = '';
+        }
+        socket.emit('end_interview');
+    };
+
+    const stopEnding = () => {
+        endingRef.current = false;
+        setIsEnding(false);
+    };
+
     // 2. Join Interview Handler
     const handleJoinInterview = () => {
         const currentUser = db.getCurrentUser();
@@ -279,7 +307,20 @@ const LiveInterview = () => {
             });
         });
 
+        newSocket.on('interview_report_error', (data) => {
+            stopEnding();
+            alert(data.message);
+        });
+
+        newSocket.on('disconnect', () => {
+            if (endingRef.current) {
+                stopEnding();
+                alert('Connection lost before your interview could be scored.');
+            }
+        });
+
         newSocket.on('ai_response', (data) => {
+            if (endingRef.current) return;
             setAiState('speaking');
             setAiResponseText(data.text);
             speakResponse(data.text);
@@ -287,21 +328,16 @@ const LiveInterview = () => {
 
         newSocket.on('interview_report', (report) => {
             console.log("Interview Ended:", report);
-            // Save & Redirect (Logic from previous fix)
-            const feedbackData = {
-                overall_score: 8,
-                overall_summary: report.feedback || "Live interview session completed.",
-                hiring_status: "Pending Review",
-                question_reviews: report.history
-                    .filter(m => m.role === 'assistant')
-                    .map((m, i) => ({
-                        question: m.content || "Question " + (i + 1),
-                        user_answer: report.history[report.history.indexOf(m) + 1]?.content || "(No Answer)",
-                        feedback: "Live session summary.",
-                        rating: 8,
-                        improved_answer: "Detailed report available in history."
-                    }))
-            };
+            newSocket.off('disconnect');
+            newSocket.disconnect();
+
+            if (!report.feedback) {
+                alert("You didn't answer any questions, so there is nothing to score.");
+                navigate('/dashboard');
+                return;
+            }
+
+            const feedbackData = report.feedback;
 
             db.saveInterview({
                 role: jobRole || "Live Interview",
@@ -318,7 +354,9 @@ const LiveInterview = () => {
 
     // 3. Indian TTS Implementation
     const speakResponse = (text) => {
+        if (endingRef.current) return;
         if ('speechSynthesis' in window) {
+            speakingRef.current = true;
             // Stop listening while AI speaks to avoid hearing itself
             if (recognitionRef.current) recognitionRef.current.stop();
 
@@ -336,10 +374,11 @@ const LiveInterview = () => {
             setSubtitle({ text: text, type: 'ai' });
 
             utterance.onend = () => {
+                speakingRef.current = false;
                 setAiState('idle');
                 setSubtitle({ text: '', type: '' });
                 // Automatically resume listening after AI finishes
-                if (micOn && recognitionRef.current) {
+                if (micOnRef.current && recognitionRef.current && !endingRef.current) {
                     try { recognitionRef.current.start(); } catch (e) { /* Already started */ }
                 }
             };
@@ -373,16 +412,19 @@ const LiveInterview = () => {
                     .map(result => result.transcript)
                     .join('');
 
+                if (speakingRef.current || endingRef.current) return;
+                transcriptRef.current = transcript;
                 setCurrentTranscript(transcript);
                 setSubtitle({ text: transcript, type: 'user' }); // Live subtitles
                 resetSilenceTimer();
             };
 
             recognition.onend = () => {
+                if (endingRef.current) return;
                 // Determine if we should restart listening
                 // If AI is NOT speaking and Mic is ON, we should be listening
-                if (aiState !== 'speaking' && micOn) {
-                    if (currentTranscript.trim().length > 0) {
+                if (!speakingRef.current && micOnRef.current) {
+                    if (transcriptRef.current.trim().length > 0) {
                         handleSendAnswer();
                     } else {
                         // Just silence, restart listening
@@ -393,7 +435,7 @@ const LiveInterview = () => {
 
             recognitionRef.current = recognition;
         }
-    }, [currentTranscript, socket, isLobby, micOn, aiState]);
+    }, [socket, isLobby]);
 
     // Silence Nudge Logic
     const resetSilenceTimer = () => {
@@ -448,7 +490,8 @@ const LiveInterview = () => {
         if (!socket) return;
         if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
 
-        const textToSend = currentTranscript;
+        const textToSend = transcriptRef.current;
+        transcriptRef.current = '';
         // Don't send empty or very short noise
         if (textToSend.trim().length > 1) {
             socket.emit('user_audio_text', { text: textToSend });
@@ -469,7 +512,7 @@ const LiveInterview = () => {
             setTimeLeft((prev) => {
                 if (prev <= 1) {
                     clearInterval(timer);
-                    socket?.emit('end_interview');
+                    endInterview();
                     return 0;
                 }
                 return prev - 1;
@@ -817,11 +860,11 @@ const LiveInterview = () => {
 
                 {/* Explicit End Button at Bottom Right */}
                 <button
-                    onClick={() => { socket?.emit('end_interview'); }}
+                    onClick={endInterview}
                     className="absolute right-8 md:px-6 md:py-3 px-4 py-2 rounded-xl bg-red-50 text-red-600 hover:bg-red-100 border border-red-100 transition-all font-bold flex items-center gap-2 group"
                 >
                     <span className="material-symbols-outlined group-hover:shake">call_end</span>
-                    <span className="hidden md:inline">End Session</span>
+                    <span className="hidden md:inline">{isEnding ? 'Scoring...' : 'End Session'}</span>
                 </button>
 
             </div>

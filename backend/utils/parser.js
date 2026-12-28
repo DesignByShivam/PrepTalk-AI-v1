@@ -1,4 +1,4 @@
-// const pdf = require('pdf-parse');
+const { PDFParse } = require('pdf-parse');
 const mammoth = require('mammoth');
 
 /**
@@ -10,7 +10,14 @@ const mammoth = require('mammoth');
 async function parseResume(buffer, ext) {
     try {
         if (ext === '.pdf') {
-            return "PDF parsing disabled for testing.";
+            const pdf = new PDFParse({ data: buffer });
+            try {
+                // No page markers, so a scanned PDF with no text comes back empty
+                const { text } = await pdf.getText({ pageJoiner: '' });
+                return text.trim();
+            } finally {
+                await pdf.destroy();
+            }
         } else if (ext === '.docx' || ext === '.doc') {
             const data = await mammoth.extractRawText({ buffer: buffer });
             return data.value;

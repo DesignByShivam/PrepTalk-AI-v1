@@ -69,7 +69,6 @@ const Navbar = () => {
                     <Link className="text-sm font-medium hover:text-primary transition-colors" to="/">Home</Link>
                     <Link className="text-sm font-medium hover:text-primary transition-colors" to="/about">About</Link>
                     <Link className="text-sm font-medium hover:text-primary transition-colors" to="/interview">Interview</Link>
-                    <Link className="text-sm font-medium hover:text-primary transition-colors" to="/resume-analyzer">Resume Analyzer</Link>
                 </nav>
 
                 {/* Right Side Actions */}

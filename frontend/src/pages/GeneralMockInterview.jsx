@@ -87,7 +87,7 @@ const MockInterview = () => {
             }
         } catch (error) {
             console.error('Interview Setup Error:', error)
-            alert('Failed to connect to backend. Please ensure the server is running on port 5005.')
+            alert(error.response?.data?.message || 'Failed to connect to backend. Please ensure the server is running on port 5005.')
         } finally {
             setLoading(false)
         }

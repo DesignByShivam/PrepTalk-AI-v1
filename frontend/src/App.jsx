@@ -6,7 +6,6 @@ import Interview from './pages/Interview'
 import Dashboard from './pages/Dashboard'
 import Onboarding from './pages/Onboarding'
 import Settings from './pages/Settings'
-import ResumeAnalyzer from './pages/ResumeAnalyzer'
 import MockInterview from './pages/GeneralMockInterview'
 import LiveInterview from './pages/LiveInterview'
 
@@ -69,14 +68,6 @@ function App() {
                     element={
                         <ProtectedRoute>
                             <Settings />
-                        </ProtectedRoute>
-                    }
-                />
-                <Route
-                    path="/resume-analyzer"
-                    element={
-                        <ProtectedRoute>
-                            <ResumeAnalyzer />
                         </ProtectedRoute>
                     }
                 />

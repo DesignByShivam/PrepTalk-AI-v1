@@ -1,5 +1,6 @@
 const Groq = require("groq-sdk");
 require('dotenv').config();
+const { TEXT_MODEL } = require('./models');
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
@@ -37,7 +38,7 @@ async function decodeResume(resumeText, targetRole) {
                     content: prompt,
                 },
             ],
-            model: "llama-3.3-70b-versatile",
+            model: TEXT_MODEL,
             temperature: 0.5,
             response_format: { type: "json_object" }, // Enforce JSON
         });
@@ -171,7 +172,7 @@ async function analyzeInterview(interviewData) {
                     content: prompt,
                 },
             ],
-            model: "llama-3.3-70b-versatile",
+            model: TEXT_MODEL,
             temperature: 0.5,
             response_format: { type: "json_object" },
         });
@@ -183,6 +184,47 @@ async function analyzeInterview(interviewData) {
         console.error('Groq Interview Analysis Error:', error);
         return { error: "Analysis failed", details: error.message };
     }
+}
+
+/**
+ * Scores a live interview from its real transcript
+ * @param {Array} history - Chat history [{ role, content }]
+ * @returns {Promise<Object|null>} Feedback, or null if the user never answered
+ * @throws If the AI could not produce a usable score
+ */
+async function scoreLiveInterview(history) {
+    // Pair each question with everything the user said before the next question
+    const answers = [];
+    let question = null;
+    for (const message of history) {
+        if (message.role === 'assistant') {
+            question = message.content;
+        } else if (question !== null) {
+            answers.push({ question, userAnswer: message.content });
+            question = null;
+        } else if (answers.length > 0) {
+            answers[answers.length - 1].userAnswer += ` ${message.content}`;
+        }
+    }
+    if (answers.length === 0) return null;
+
+    const feedback = await analyzeInterview(answers);
+    const score = Number(feedback.overall_score);
+    if (feedback.error || feedback.overall_score == null || !Number.isFinite(score)) {
+        throw new Error(feedback.details || feedback.error || 'AI response had no overall score');
+    }
+
+    const reviews = Array.isArray(feedback.question_reviews) ? feedback.question_reviews : [];
+    return {
+        ...feedback,
+        overall_score: score,
+        // Show the real transcript, not the AI's retelling of it
+        question_reviews: answers.map((answer, i) => ({
+            ...reviews[i],
+            question: answer.question,
+            user_answer: answer.userAnswer
+        }))
+    };
 }
 
 /**
@@ -220,9 +262,11 @@ async function generateLiveResponse(history, context) {
 
         const completion = await groq.chat.completions.create({
             messages: messages,
-            model: "llama-3.3-70b-versatile",
+            model: TEXT_MODEL,
             temperature: 0.6,
-            max_tokens: 150
+            // The model spends some of these tokens on hidden reasoning before it replies
+            reasoning_effort: "low",
+            max_completion_tokens: 1024
         });
 
         return completion.choices[0]?.message?.content || "I didn't quite catch that. Could you repeat?";
@@ -266,4 +310,4 @@ async function analyzeScreenContent(imageBase64) {
     }
 }
 
-module.exports = { decodeResume, analyzeInterview, generateLiveResponse, analyzeScreenContent };
+module.exports = { decodeResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };

@@ -21,6 +21,7 @@ try {
 const { parseResume } = require('./utils/parser');
 const { decodeResume } = require('./utils/ai');
 const { generateQuestions } = require('./utils/questions');
+const { TEXT_MODEL } = require('./utils/models');
 
 const http = require('http');
 const { Server } = require('socket.io');
@@ -95,7 +96,7 @@ app.post('/api/upload', upload.single('resume'), async (req, res) => {
         const textContent = await parseResume(fileBuffer, fileExt);
 
         if (!textContent) {
-            return res.status(500).json({ success: false, message: 'Failed to extract text from file.' });
+            return res.status(422).json({ success: false, message: 'We could not read any text in this file. If it is a scanned resume, please upload a text-based PDF or DOCX.' });
         }
 
         // AI Decoding Phase
@@ -209,5 +210,5 @@ app.post('/api/auth/verify-otp', (req, res) => {
 httpServer.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
     console.log(`Socket.IO Server running`);
-    console.log(`AI Engine: Groq (Llama 3)`);
+    console.log(`AI Engine: Groq (${TEXT_MODEL})`);
 });
