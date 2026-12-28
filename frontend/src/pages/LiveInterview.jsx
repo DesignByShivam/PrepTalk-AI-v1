@@ -45,6 +45,11 @@ const LiveInterview = () => {
     const speakingRef = useRef(false);
     const micOnRef = useRef(false);
     micOnRef.current = micOn;
+    const mediaRequestRef = useRef(0); // Ignores camera/mic requests that a newer one replaced
+    const joiningRef = useRef(false);
+    const utteranceRef = useRef(null); // Chrome can drop onend if nothing holds the utterance
+    const speechTimeoutRef = useRef(null);
+    const useMicTrackRef = useRef(true); // Off if this browser can't transcribe the chosen mic
 
     const userVideoRef = useRef(null);
     const screenShareRef = useRef(null);
@@ -66,38 +71,30 @@ const LiveInterview = () => {
 
     const [mediaError, setMediaError] = useState(null);
 
-    // 1. Initialize User Media (Cam/Mic) for Lobby
+    // 1. Ask for camera and mic as soon as the lobby opens.
+    // Browsers hide device ids until permission is given, so ask first and list devices after.
     useEffect(() => {
-        // Enumerate Devices (Simplified - Show All to debug)
-        const getDevices = async () => {
-            try {
-                const devices = await navigator.mediaDevices.enumerateDevices();
-                const audioInputs = devices.filter(device => device.kind === 'audioinput');
-                setAudioDevices(audioInputs);
+        // Deferred so React StrictMode's double mount asks only once
+        const startTimer = setTimeout(() => startMediaPreview(), 0);
 
-                // Validate selected device - if current selection isn't in list, select default
-                const currentExists = audioInputs.find(d => d.deviceId === selectedAudioDevice);
-                if (!currentExists || !selectedAudioDevice) {
-                    const defaultDev = audioInputs.find(d => d.deviceId === 'default');
-                    setSelectedAudioDevice(defaultDev ? defaultDev.deviceId : (audioInputs[0]?.deviceId || ''));
-                }
-            } catch (err) {
-                console.error("Error enumerating devices:", err);
-                setMediaError("Could not list audio devices.");
-            }
+        // Plugging in or removing a headset
+        const handleDeviceChange = async () => {
+            await loadDevices();
+            if (streamRef.current && !getLiveMicTrack()) startMediaPreview('');
         };
-        getDevices();
-
-        // Listen for device changes (plugging in headset)
-        navigator.mediaDevices.ondevicechange = getDevices;
+        navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
 
         return () => {
+            clearTimeout(startTimer);
+            navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
+            mediaRequestRef.current++;
             // Cleanup media on unmount
             if (streamRef.current) {
                 streamRef.current.getTracks().forEach(t => t.stop());
             }
             if (audioContextRef.current) {
                 audioContextRef.current.close();
+                audioContextRef.current = null;
             }
             if (requestAnimationFrameRef.current) {
                 cancelAnimationFrame(requestAnimationFrameRef.current);
@@ -105,12 +102,16 @@ const LiveInterview = () => {
         };
     }, []);
 
-    // Re-initialize media when device changes or invalid
-    useEffect(() => {
-        if (selectedAudioDevice) {
-            startMediaPreview();
+    const getLiveMicTrack = () => streamRef.current?.getAudioTracks().find(t => t.readyState === 'live');
+
+    const loadDevices = async () => {
+        try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            setAudioDevices(devices.filter(device => device.kind === 'audioinput'));
+        } catch (err) {
+            console.error("Error enumerating devices:", err);
         }
-    }, [selectedAudioDevice]);
+    };
 
     // Re-attach stream to video element whenever view changes (Lobby <-> Active)
     useEffect(() => {
@@ -120,35 +121,53 @@ const LiveInterview = () => {
         }
     }, [isLobby, camOn]);
 
-    const startMediaPreview = async () => {
+    // Returns true once the mic is live. The camera is optional.
+    const startMediaPreview = async (deviceId = selectedAudioDevice) => {
+        const requestId = ++mediaRequestRef.current;
         setMediaError(null); // Reset error
         try {
             // Stop previous tracks
             if (streamRef.current) {
                 streamRef.current.getTracks().forEach(t => t.stop());
+                streamRef.current = null;
             }
 
-            const constraints = {
-                video: true,
-                audio: selectedAudioDevice ? { deviceId: { exact: selectedAudioDevice } } : true
-            };
-
-            console.log("Requesting media with constraints:", constraints);
-            const stream = await navigator.mediaDevices.getUserMedia(constraints);
+            const audio = deviceId ? { deviceId: { exact: deviceId } } : true;
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: true, audio });
+            } catch (err) {
+                console.warn("Camera and mic together failed, trying mic only:", err);
+                stream = await navigator.mediaDevices.getUserMedia({ audio });
+            }
+            if (requestId !== mediaRequestRef.current) {
+                stream.getTracks().forEach(t => t.stop());
+                return false;
+            }
             streamRef.current = stream;
 
             if (userVideoRef.current) {
                 userVideoRef.current.srcObject = stream;
                 userVideoRef.current.muted = true;
             }
-            setCamOn(true);
+            const hasCamera = stream.getVideoTracks().length > 0;
+            setCamOn(hasCamera);
             setMicOn(true);
+            micOnRef.current = true;
+            if (!hasCamera) {
+                setMediaError("Your mic is on, but the camera could not start. Allow the camera from the icon next to the web address, or continue without it.");
+            }
 
             // Setup Audio Visualization
             setupAudioVisualizer(stream);
 
+            setSelectedAudioDevice(stream.getAudioTracks()[0]?.getSettings().deviceId || '');
+            await loadDevices();
+            return true;
+
         } catch (err) {
             console.error("Media Access Error:", err);
+            if (requestId !== mediaRequestRef.current) return false;
             setCamOn(false);
             setMicOn(false);
 
@@ -162,6 +181,7 @@ const LiveInterview = () => {
             } else {
                 setMediaError(`Error accessing media: ${err.message}`);
             }
+            return false;
         }
     };
 
@@ -174,6 +194,8 @@ const LiveInterview = () => {
         if (audioContext.state === 'suspended') {
             audioContext.resume();
         }
+
+        if (requestAnimationFrameRef.current) cancelAnimationFrame(requestAnimationFrameRef.current);
 
         const source = audioContext.createMediaStreamSource(stream);
         const analyser = audioContext.createAnalyser();
@@ -209,6 +231,26 @@ const LiveInterview = () => {
         updateLevel();
     };
 
+    // Start speech recognition on the mic chosen in the lobby.
+    // Without a track, Chrome listens to the Windows default mic, which may be a different one.
+    const startRecognition = (recognition) => {
+        const track = getLiveMicTrack();
+        try {
+            if (useMicTrackRef.current && track) recognition.start(track);
+            else recognition.start();
+        } catch (err) {
+            if (err.name === 'InvalidStateError') return; // Already listening
+            console.warn("Could not listen to the chosen mic, using the default one:", err);
+            useMicTrackRef.current = false;
+            recognition.start();
+        }
+    };
+
+    const startListening = () => {
+        if (!recognitionRef.current || !micOnRef.current || speakingRef.current || endingRef.current) return;
+        startRecognition(recognitionRef.current);
+    };
+
     // Test Mic Function (Lobby)
     const handleTestMic = () => {
         if (!('webkitSpeechRecognition' in window)) {
@@ -231,6 +273,7 @@ const LiveInterview = () => {
 
         recognition.onerror = (event) => {
             console.error("Speech Recognition Error:", event.error);
+            if (event.error === 'audio-capture') useMicTrackRef.current = false; // Next test uses the default mic
             let errorMsg = "No speech detected.";
             if (event.error === 'not-allowed') errorMsg = "Microphone permission denied.";
             if (event.error === 'no-speech') errorMsg = "No audio detected. Check Input Connection.";
@@ -254,7 +297,7 @@ const LiveInterview = () => {
             }, 500);
         };
 
-        recognition.start();
+        startRecognition(recognition);
 
         // Timeout 5s
         setTimeout(() => {
@@ -286,12 +329,19 @@ const LiveInterview = () => {
     };
 
     // 2. Join Interview Handler
-    const handleJoinInterview = () => {
+    const handleJoinInterview = async () => {
         const currentUser = db.getCurrentUser();
         if (!currentUser || !jobRole) {
             navigate('/dashboard');
             return;
         }
+
+        // The interview can't work without a mic, so stay in the lobby and show why
+        if (joiningRef.current) return;
+        joiningRef.current = true;
+        const micReady = getLiveMicTrack() || await startMediaPreview();
+        joiningRef.current = false;
+        if (!micReady) return;
 
         const newSocket = io(ENDPOINT);
         setSocket(newSocket);
@@ -361,7 +411,9 @@ const LiveInterview = () => {
             if (recognitionRef.current) recognitionRef.current.stop();
 
             speechSynthesis.cancel();
+            clearTimeout(speechTimeoutRef.current);
             const utterance = new SpeechSynthesisUtterance(text);
+            utteranceRef.current = utterance;
             utterance.rate = 1.0;
 
             const voices = speechSynthesis.getVoices();
@@ -373,20 +425,29 @@ const LiveInterview = () => {
 
             setSubtitle({ text: text, type: 'ai' });
 
-            utterance.onend = () => {
+            const finishSpeaking = () => {
+                if (utteranceRef.current !== utterance) return; // A newer reply took over
+                utteranceRef.current = null;
+                clearTimeout(speechTimeoutRef.current);
                 speakingRef.current = false;
                 setAiState('idle');
                 setSubtitle({ text: '', type: '' });
                 // Automatically resume listening after AI finishes
-                if (micOnRef.current && recognitionRef.current && !endingRef.current) {
-                    try { recognitionRef.current.start(); } catch (e) { /* Already started */ }
-                }
+                startListening();
             };
+            utterance.onend = finishSpeaking;
+            utterance.onerror = finishSpeaking;
+            // Chrome sometimes never reports the end of speech, which would leave the mic off
+            speechTimeoutRef.current = setTimeout(() => {
+                finishSpeaking();
+                speechSynthesis.cancel();
+            }, 5000 + text.length * 100);
 
             speechSynthesis.speak(utterance);
         } else {
             console.warn("TTS not supported");
             setAiState('idle');
+            startListening();
         }
     };
 
@@ -419,6 +480,24 @@ const LiveInterview = () => {
                 resetSilenceTimer();
             };
 
+            recognition.onerror = (event) => {
+                if (event.error === 'no-speech' || event.error === 'aborted') return;
+                console.error("Speech Recognition Error:", event.error);
+                if (event.error === 'audio-capture' && useMicTrackRef.current) {
+                    useMicTrackRef.current = false; // onend retries with the default mic
+                    return;
+                }
+                const messages = {
+                    'not-allowed': 'Chrome is blocking the microphone. Allow it from the icon next to the web address, then press the mic button.',
+                    'audio-capture': 'No microphone found. Connect one, then press the mic button.',
+                    'network': 'Chrome could not reach its speech service. Check your internet, then press the mic button.'
+                };
+                micOnRef.current = false; // Stop retrying until the user presses the mic button
+                setMicOn(false);
+                setAiState('idle');
+                setSubtitle({ text: messages[event.error] || `Speech recognition failed (${event.error}). Press the mic button to try again.`, type: 'system' });
+            };
+
             recognition.onend = () => {
                 if (endingRef.current) return;
                 // Determine if we should restart listening
@@ -428,13 +507,29 @@ const LiveInterview = () => {
                         handleSendAnswer();
                     } else {
                         // Just silence, restart listening
-                        try { recognition.start(); } catch (e) { /* ignore */ }
+                        setTimeout(startListening, 250);
                     }
                 }
             };
 
             recognitionRef.current = recognition;
+        } else {
+            setSubtitle({ text: 'This browser cannot turn speech into text. Please use Google Chrome.', type: 'system' });
         }
+
+        // Leaving the page: stop talking, listening and the session
+        return () => {
+            clearTimeout(speechTimeoutRef.current);
+            utteranceRef.current = null;
+            speechSynthesis.cancel();
+            if (recognitionRef.current) {
+                recognitionRef.current.onend = null;
+                recognitionRef.current.abort();
+                recognitionRef.current = null;
+            }
+            socket?.off('disconnect');
+            socket?.disconnect();
+        };
     }, [socket, isLobby]);
 
     // Silence Nudge Logic
@@ -454,8 +549,9 @@ const LiveInterview = () => {
     };
 
     // Don't interrupt AI
-    const toggleMic = () => {
+    const toggleMic = async () => {
         if (micOn) {
+            micOnRef.current = false;
             recognitionRef.current?.stop();
             setMicOn(false);
             setAiState('idle');
@@ -464,25 +560,42 @@ const LiveInterview = () => {
                 streamRef.current.getAudioTracks().forEach(t => t.enabled = false);
             }
         } else {
-            if (streamRef.current) {
-                streamRef.current.getAudioTracks().forEach(t => t.enabled = true);
+            if (!getLiveMicTrack() && !(await startMediaPreview())) {
+                setSubtitle({ text: 'Microphone is blocked. Allow it from the icon next to the web address, then try again.', type: 'system' });
+                return;
             }
+            streamRef.current.getAudioTracks().forEach(t => t.enabled = true);
             setMicOn(true);
+            micOnRef.current = true;
             setSubtitle({ text: 'Microphone Active', type: 'system' });
             setTimeout(() => setSubtitle({ text: '', type: '' }), 2000);
 
-            try { recognitionRef.current?.start(); } catch (e) { }
+            startListening();
         }
     };
 
     // Camera Toggle logic needs to persist stream but toggle track enable/disable
-    const toggleCam = () => {
-        if (streamRef.current) {
-            const videoTrack = streamRef.current.getVideoTracks()[0];
-            if (videoTrack) {
-                videoTrack.enabled = !videoTrack.enabled;
-                setCamOn(videoTrack.enabled);
-            }
+    const toggleCam = async () => {
+        const videoTrack = streamRef.current?.getVideoTracks().find(t => t.readyState === 'live');
+        if (videoTrack) {
+            videoTrack.enabled = !videoTrack.enabled;
+            setCamOn(videoTrack.enabled);
+            return;
+        }
+
+        // The camera never started, so ask for it now
+        try {
+            const cameraStream = await navigator.mediaDevices.getUserMedia({ video: true });
+            if (!streamRef.current) streamRef.current = new MediaStream();
+            streamRef.current.getVideoTracks().forEach(t => streamRef.current.removeTrack(t));
+            streamRef.current.addTrack(cameraStream.getVideoTracks()[0]);
+            setMediaError(null);
+            setCamOn(true);
+        } catch (err) {
+            console.error("Camera Error:", err);
+            const text = 'The camera could not start. Allow it from the icon next to the web address, and close other apps using it.';
+            setMediaError(text);
+            setSubtitle({ text, type: 'system' });
         }
     };
 
@@ -500,7 +613,7 @@ const LiveInterview = () => {
             // AI will respond, causing state -> speaking, which handles the loop
         } else {
             // Restart listening if it was just noise
-            try { recognitionRef.current.start(); } catch (e) { }
+            startListening();
         }
     };
 
@@ -632,7 +745,7 @@ const LiveInterview = () => {
 
                             <select
                                 value={selectedAudioDevice}
-                                onChange={(e) => setSelectedAudioDevice(e.target.value)}
+                                onChange={(e) => startMediaPreview(e.target.value)}
                                 className="w-full bg-white border border-gray-200 text-gray-900 text-sm rounded-lg p-2.5 focus:ring-primary focus:border-primary outline-none shadow-sm"
                             >
                                 {audioDevices.map((device, idx) => (

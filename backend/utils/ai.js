@@ -116,6 +116,61 @@ async function decodeResume(resumeText, targetRole) {
 }
 
 /**
+ * Reviews a resume for a target role or a specific job description
+ * @param {string} resumeText
+ * @param {{ role?: string, jobDescription?: string }} target
+ * @returns {Promise<Object>}
+ * @throws If the AI could not produce a usable review
+ */
+async function reviewResume(resumeText, { role, jobDescription }) {
+    const target = jobDescription ? `this job description:\n"${jobDescription}"` : `the role "${role}"`;
+    const prompt = `
+        You are an expert recruiter. Review the resume below against ${target}
+
+        Resume:
+        "${resumeText}"
+
+        Base every point only on what the resume actually says. Be honest and specific.
+        Return ONLY valid JSON with this structure:
+        {
+            "jobTitle": "the job title being applied for",
+            "fitScore": 0, // 0-100, how well the resume fits
+            "experienceLevel": "Fresher, Junior, Mid-level or Senior",
+            "strengths": ["2 to 4 short points"],
+            "improvements": [{ "title": "short fix", "detail": "one sentence on how" }], // 2 to 4 items
+            "matchedSkills": ["skills in the resume that this job needs"],
+            "missingSkills": ["important skills for this job that the resume does not show"],
+            "summary": "2 to 3 sentences on overall readiness"
+        }
+    `;
+
+    const completion = await groq.chat.completions.create({
+        messages: [{ role: "user", content: prompt }],
+        model: TEXT_MODEL,
+        temperature: 0.3,
+        response_format: { type: "json_object" },
+    });
+
+    const review = JSON.parse(completion.choices[0]?.message?.content || '{}');
+    const score = Number(review.fitScore);
+    if (review.fitScore == null || !Number.isFinite(score) || !review.summary) {
+        throw new Error('AI response was missing the score or summary');
+    }
+
+    const list = (value) => (Array.isArray(value) ? value : []);
+    return {
+        jobTitle: review.jobTitle || role || 'This job',
+        fitScore: Math.max(0, Math.min(100, Math.round(score))),
+        experienceLevel: review.experienceLevel || 'Not clear',
+        strengths: list(review.strengths),
+        improvements: list(review.improvements),
+        matchedSkills: list(review.matchedSkills),
+        missingSkills: list(review.missingSkills),
+        summary: review.summary
+    };
+}
+
+/**
  * Analyzes the user's interview answers specifically
  * @param {Array} interviewData - Array of { question, userAnswer }
  * @returns {Promise<Object>} Structured feedback
@@ -310,4 +365,4 @@ async function analyzeScreenContent(imageBase64) {
     }
 }
 
-module.exports = { decodeResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };
+module.exports = { decodeResume, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };

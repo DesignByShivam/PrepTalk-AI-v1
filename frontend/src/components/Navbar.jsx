@@ -2,6 +2,18 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import db from '../utils/db'; // Adjust path if necessary depending on where components folder is
 
+const GUEST_LINKS = [
+    { to: '/', label: 'Home' },
+    { to: '/about', label: 'About' },
+    { to: '/interview', label: 'Interview' }
+];
+
+const USER_LINKS = [
+    { to: '/dashboard', label: 'Dashboard' },
+    { to: '/interview', label: 'Interview' },
+    { to: '/resume-analyzer', label: 'Resume Checker' }
+];
+
 const Navbar = () => {
     const navigate = useNavigate();
     const [user, setUser] = useState(null);
@@ -66,9 +78,9 @@ const Navbar = () => {
 
                 {/* Center Navigation */}
                 <nav className="hidden md:flex items-center gap-10">
-                    <Link className="text-sm font-medium hover:text-primary transition-colors" to="/">Home</Link>
-                    <Link className="text-sm font-medium hover:text-primary transition-colors" to="/about">About</Link>
-                    <Link className="text-sm font-medium hover:text-primary transition-colors" to="/interview">Interview</Link>
+                    {(user ? USER_LINKS : GUEST_LINKS).map(({ to, label }) => (
+                        <Link key={to} className="text-sm font-medium hover:text-primary transition-colors" to={to}>{label}</Link>
+                    ))}
                 </nav>
 
                 {/* Right Side Actions */}
