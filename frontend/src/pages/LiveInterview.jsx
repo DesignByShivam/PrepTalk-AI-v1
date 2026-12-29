@@ -5,11 +5,12 @@ import axios from 'axios';
 import AIAvatar from '../components/AIAvatar';
 import db from '../utils/db';
 import { recordAnswer } from '../utils/answerRecorder';
+import { detectSpeech } from '../utils/speechDetector';
 
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
 // Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
-const APP_VERSION = '1.5';
+const APP_VERSION = '1.6';
 
 // People pause to think, so silence alone doesn't end an answer:
 const LISTENING_HINT_MS = 2500; // show "I'm listening"
@@ -18,6 +19,7 @@ const MAX_PAUSE_MS = 12000; // move on even if it sounds unfinished
 // Voice needed before we treat sound as speech, so clicks and coughs don't count
 const MIN_VOICE_MS = 500;
 const TICK_MS = 100;
+const MAX_CAPTION_ERRORS = 3;
 
 const LiveInterview = () => {
     const location = useLocation();
@@ -58,6 +60,9 @@ const LiveInterview = () => {
     const submittingRef = useRef(null); // Promise while an answer is being transcribed and sent
     const lastQuestionRef = useRef('');
     const [hint, setHint] = useState(''); // Small message while the user pauses
+    const detectorRef = useRef(null); // Speech detector for the current mic, or null if unavailable
+    const speechChanceRef = useRef(0); // Highest speech probability since the last check
+    const captionErrorsRef = useRef(0);
     const captionsOnRef = useRef(true); // Off if Chrome's live captions fail; recording still works
     const speakingRef = useRef(false);
     const micOnRef = useRef(false);
@@ -106,8 +111,10 @@ const LiveInterview = () => {
             navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
             mediaRequestRef.current++;
             // Cleanup media on unmount
+            stopSpeechDetector();
             if (streamRef.current) {
                 streamRef.current.getTracks().forEach(t => t.stop());
+                streamRef.current = null;
             }
             if (audioContextRef.current) {
                 audioContextRef.current.close();
@@ -177,6 +184,7 @@ const LiveInterview = () => {
 
             // Setup Audio Visualization
             setupAudioVisualizer(stream);
+            startSpeechDetector(stream);
 
             setSelectedAudioDevice(stream.getAudioTracks()[0]?.getSettings().deviceId || '');
             await loadDevices();
@@ -199,6 +207,25 @@ const LiveInterview = () => {
                 setMediaError(`Error accessing media: ${err.message}`);
             }
             return false;
+        }
+    };
+
+    const stopSpeechDetector = () => {
+        detectorRef.current?.stop();
+        detectorRef.current = null;
+    };
+
+    const startSpeechDetector = async (stream) => {
+        stopSpeechDetector();
+        try {
+            const detector = await detectSpeech(stream, (probability) => {
+                speechChanceRef.current = Math.max(speechChanceRef.current, probability);
+            });
+            // The user may have switched mics or left while it loaded
+            if (streamRef.current !== stream) return detector.stop();
+            detectorRef.current = detector;
+        } catch (err) {
+            console.error("Speech detector could not start, using simpler checks:", err);
         }
     };
 
@@ -266,7 +293,9 @@ const LiveInterview = () => {
     const startListening = () => {
         if (!socketRef.current || !micOnRef.current || speakingRef.current || endingRef.current) return;
         if (!answerRef.current) beginAnswer();
-        markSound(answerRef.current); // Unmuting shouldn't count the muted time as a pause
+        answerRef.current.lastSound = Date.now(); // Unmuting shouldn't count the muted time as a pause
+        speechChanceRef.current = 0;
+        setHint('');
         setAiState('listening');
         startCaptions();
     };
@@ -315,7 +344,22 @@ const LiveInterview = () => {
     const markSound = (answer) => {
         answer.lastSound = Date.now();
         answer.checked = false;
-        setHint('');
+        setHint('Hearing you...');
+    };
+
+    const hasVoice = (answer) => {
+        if (detectorRef.current) {
+            const chance = speechChanceRef.current;
+            speechChanceRef.current = 0;
+            return chance > 0.6;
+        }
+        if (captionsOnRef.current) return false; // The captions show when the user speaks
+
+        // Last resort: louder than the room's background noise, which drops at once and rises slowly
+        const level = getMicLevel();
+        const isLoud = level > Math.max(12, answer.noiseLevel * 1.8);
+        answer.noiseLevel = Math.min(level, answer.noiseLevel * 1.01 + 0.02);
+        return isLoud;
     };
 
     // Runs while the user answers. Decides when to wait, reassure, or move on
@@ -323,10 +367,7 @@ const LiveInterview = () => {
         if (!micOnRef.current) return;
         const now = Date.now();
 
-        // Follow the room's background noise: drop at once, rise slowly
-        const level = getMicLevel();
-        const isVoice = level > Math.max(12, answer.noiseLevel * 1.8);
-        answer.noiseLevel = Math.min(level, answer.noiseLevel * 1.01 + 0.02);
+        const isVoice = hasVoice(answer);
         if (isVoice) {
             answer.voiceMs += TICK_MS;
             answer.unsentVoiceMs += TICK_MS;
@@ -659,6 +700,7 @@ const LiveInterview = () => {
                 answer.captions = Array.from(event.results)
                     .map(result => result[0].transcript.trim())
                     .join(' ');
+                captionErrorsRef.current = 0;
                 answer.hasNewCaptions = true;
                 markSound(answer);
 
@@ -674,7 +716,11 @@ const LiveInterview = () => {
                     useMicTrackRef.current = false; // onend retries with the default mic
                     return;
                 }
-                captionsOnRef.current = false; // The recording still captures the answer
+                // Retry a few times. The recording captures the answer even without captions
+                captionErrorsRef.current++;
+                if (event.error === 'not-allowed' || captionErrorsRef.current >= MAX_CAPTION_ERRORS) {
+                    captionsOnRef.current = false;
+                }
             };
 
             recognition.onend = () => {
@@ -991,10 +1037,16 @@ const LiveInterview = () => {
     }
 
     // ACTIVE INTERVIEW VIEW (Light Theme)
+    const statusText = hint || {
+        speaking: 'The interviewer is speaking...',
+        listening: 'Your turn. Please speak.',
+        thinking: 'Thinking about your answer...'
+    }[aiState];
+
     return (
         <div className="h-[calc(100vh-4rem)] bg-gray-50 text-gray-900 flex flex-col overflow-hidden font-display">
             {/* Top Bar */}
-            <div className="h-16 border-b border-gray-200 flex items-center justify-between px-6 bg-white/80 backdrop-blur-sm z-30 relative shadow-sm">
+            <div className="h-16 shrink-0 border-b border-gray-200 flex items-center justify-between px-6 bg-white/80 backdrop-blur-sm z-30 relative shadow-sm">
                 <div className="flex items-center gap-3">
                     <div className="w-3 h-3 rounded-full bg-red-500 animate-pulse shadow-[0_0_10px_rgba(239,68,68,0.5)]"></div>
                     <span className="font-bold tracking-wide text-sm md:text-base text-gray-900">LIVE SESSION</span>
@@ -1006,16 +1058,17 @@ const LiveInterview = () => {
             </div>
 
             {/* Main Content Grid */}
-            <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-4 p-4 md:p-6 relative">
+            {/* min-h-0 lets the cards shrink, so the controls below always stay on screen */}
+            <div className="flex-1 min-h-0 grid grid-cols-1 grid-rows-2 md:grid-cols-2 md:grid-rows-1 gap-4 p-4 md:p-6 relative">
 
                 {/* Left: AI Avatar */}
-                <div className="flex flex-col items-center justify-center bg-white rounded-3xl border border-gray-200 relative overflow-hidden shadow-sm">
+                <div className="min-h-0 flex flex-col items-center justify-center bg-white rounded-3xl border border-gray-200 relative overflow-hidden shadow-sm">
                     {/* removed dark gradients */}
                     <AIAvatar isSpeaking={aiState === 'speaking'} isListening={aiState === 'listening'} isThinking={aiState === 'thinking'} />
 
                     {/* Captions / Chat Bubble */}
                     {(aiResponseText || currentTranscript || subtitle.text) && (
-                        <div className="absolute bottom-6 w-[90%] md:w-3/4 flex flex-col gap-2 pointer-events-none z-30">
+                        <div className="absolute bottom-6 max-h-[80%] w-[90%] md:w-3/4 flex flex-col gap-2 pointer-events-none z-30">
                             {/* Subtitles Container */}
                             <div className={`p-4 rounded-xl backdrop-blur-xl border border-white/40 shadow-xl transition-all duration-300 ${subtitle.type === 'ai' ? 'bg-blue-600/90 self-start text-left text-white' : subtitle.type === 'user' ? 'bg-gray-100/90 self-end text-right text-gray-800' : subtitle.type === 'system' ? 'bg-red-100 self-center text-center text-red-600' : 'opacity-0'}`}>
                                 <p className="font-medium leading-relaxed">
@@ -1027,12 +1080,12 @@ const LiveInterview = () => {
                 </div>
 
                 {/* Right: User Video */}
-                <div className={`flex flex-col items-center justify-center bg-black rounded-3xl border relative overflow-hidden group shadow-inner transition-all duration-300 ${audioLevel > 15 ? 'border-primary shadow-[0_0_20px_rgba(37,99,235,0.3)]' : 'border-gray-800'}`}>
+                <div className={`min-h-0 flex flex-col items-center justify-center bg-black rounded-3xl border relative overflow-hidden group shadow-inner transition-all duration-300 ${audioLevel > 15 ? 'border-primary shadow-[0_0_20px_rgba(37,99,235,0.3)]' : 'border-gray-800'}`}>
                     <video
                         ref={userVideoRef}
                         autoPlay
                         muted
-                        className={`w-full h-full object-cover transform scale-x-[-1] transition-opacity duration-500 ${camOn ? 'opacity-100' : 'opacity-0'}`}
+                        className={`absolute inset-0 w-full h-full object-cover transform scale-x-[-1] transition-opacity duration-500 ${camOn ? 'opacity-100' : 'opacity-0'}`}
                     />
                     {!camOn && (
                         <div className="absolute inset-0 flex items-center justify-center text-gray-500 flex-col gap-2 bg-gray-900">
@@ -1088,10 +1141,10 @@ const LiveInterview = () => {
             </div>
 
             {/* Bottom Controls */}
-            <div className="h-24 bg-white border-t border-gray-200 flex items-center justify-center gap-6 relative px-8 shadow-[0_-5px_20px_rgba(0,0,0,0.05)]">
-                {hint && (
+            <div className="h-24 shrink-0 bg-white border-t border-gray-200 flex items-center justify-center gap-6 relative px-8 shadow-[0_-5px_20px_rgba(0,0,0,0.05)]">
+                {statusText && (
                     <div role="status" className="absolute bottom-full mb-3 left-1/2 -translate-x-1/2 z-40 w-max max-w-[90%] px-4 py-2 rounded-full bg-green-50 border border-green-200 text-green-700 text-sm font-bold shadow-lg">
-                        {hint}
+                        {statusText}
                     </div>
                 )}
 
