@@ -1,5 +1,6 @@
 const Groq = require("groq-sdk");
 require('dotenv').config();
+const { TEXT_MODEL } = require('./models');
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
@@ -52,7 +53,7 @@ async function generateQuestions(analysis, duration, role) {
                     content: prompt,
                 },
             ],
-            model: "llama-3.3-70b-versatile",
+            model: TEXT_MODEL,
             temperature: 0.7,
             response_format: { type: "json_object" }, // Enforce JSON
         });

@@ -19,8 +19,9 @@ try {
 }
 
 const { parseResume } = require('./utils/parser');
-const { decodeResume } = require('./utils/ai');
+const { decodeResume, reviewResume, transcribeAnswer } = require('./utils/ai');
 const { generateQuestions } = require('./utils/questions');
+const { TEXT_MODEL } = require('./utils/models');
 
 const http = require('http');
 const { Server } = require('socket.io');
@@ -95,7 +96,7 @@ app.post('/api/upload', upload.single('resume'), async (req, res) => {
         const textContent = await parseResume(fileBuffer, fileExt);
 
         if (!textContent) {
-            return res.status(500).json({ success: false, message: 'Failed to extract text from file.' });
+            return res.status(422).json({ success: false, message: 'We could not read any text in this file. If it is a scanned resume, please upload a text-based PDF or DOCX.' });
         }
 
         // AI Decoding Phase
@@ -116,6 +117,49 @@ app.post('/api/upload', upload.single('resume'), async (req, res) => {
     } catch (error) {
         console.error('Upload Error:', error);
         res.status(500).json({ success: false, message: 'Server error during upload/parsing.' });
+    }
+});
+
+// Endpoint: Turn a spoken interview answer into text
+app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: 'No audio uploaded.' });
+        }
+        const { jobRole, studentName } = req.body;
+        const text = await transcribeAnswer(req.file.buffer, req.file.originalname, { jobRole, studentName });
+        res.json({ success: true, text });
+    } catch (error) {
+        console.error('Transcription Error:', error);
+        res.status(502).json({ success: false, message: 'Could not transcribe the answer.' });
+    }
+});
+
+// Endpoint: Resume Checker (by role or job description)
+app.post('/api/check-resume', upload.single('resume'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: 'Please upload your resume first.' });
+        }
+        const fileExt = path.extname(req.file.originalname).toLowerCase();
+        if (!['.pdf', '.docx'].includes(fileExt)) {
+            return res.status(400).json({ success: false, message: 'Please upload a PDF or DOCX file.' });
+        }
+        const { role, jobDescription } = req.body;
+        if (!role && !jobDescription) {
+            return res.status(400).json({ success: false, message: 'Please choose a role or paste a job description.' });
+        }
+
+        const resumeText = await parseResume(req.file.buffer, fileExt);
+        if (!resumeText) {
+            return res.status(422).json({ success: false, message: 'We could not read any text in this file. If it is a scanned resume, please upload a text-based PDF or DOCX.' });
+        }
+
+        const review = await reviewResume(resumeText, { role, jobDescription });
+        res.json({ success: true, review, resumeText });
+    } catch (error) {
+        console.error('Resume Check Error:', error);
+        res.status(502).json({ success: false, message: 'The AI could not review your resume right now. Please try again.' });
     }
 });
 
@@ -209,5 +253,5 @@ app.post('/api/auth/verify-otp', (req, res) => {
 httpServer.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
     console.log(`Socket.IO Server running`);
-    console.log(`AI Engine: Groq (Llama 3)`);
+    console.log(`AI Engine: Groq (${TEXT_MODEL})`);
 });

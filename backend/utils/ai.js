@@ -1,5 +1,6 @@
 const Groq = require("groq-sdk");
 require('dotenv').config();
+const { TEXT_MODEL, SPEECH_MODEL } = require('./models');
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
@@ -37,7 +38,7 @@ async function decodeResume(resumeText, targetRole) {
                     content: prompt,
                 },
             ],
-            model: "llama-3.3-70b-versatile",
+            model: TEXT_MODEL,
             temperature: 0.5,
             response_format: { type: "json_object" }, // Enforce JSON
         });
@@ -115,6 +116,86 @@ async function decodeResume(resumeText, targetRole) {
 }
 
 /**
+ * Turns a recorded interview answer into text
+ * @param {Buffer} audio
+ * @param {string} filename - Its extension tells Groq the audio format
+ * @param {{ jobRole?: string, studentName?: string }} context - Helps with names and job terms
+ * @returns {Promise<string>} Empty if there was no speech
+ */
+async function transcribeAnswer(audio, filename, { jobRole, studentName }) {
+    const transcription = await groq.audio.transcriptions.create({
+        file: await Groq.toFile(audio, filename),
+        model: SPEECH_MODEL,
+        language: 'en',
+        prompt: `Job interview for ${jobRole || 'a job'}. The candidate is ${studentName || 'a student'}.`,
+        response_format: 'verbose_json'
+    });
+
+    // The model can invent words for silence, so drop the parts it doubts were speech
+    if (!Array.isArray(transcription.segments)) return (transcription.text || '').trim();
+    return transcription.segments
+        .filter(segment => !(segment.no_speech_prob > 0.6 && segment.avg_logprob < -0.5))
+        .map(segment => segment.text.trim())
+        .join(' ')
+        .trim();
+}
+
+/**
+ * Reviews a resume for a target role or a specific job description
+ * @param {string} resumeText
+ * @param {{ role?: string, jobDescription?: string }} target
+ * @returns {Promise<Object>}
+ * @throws If the AI could not produce a usable review
+ */
+async function reviewResume(resumeText, { role, jobDescription }) {
+    const target = jobDescription ? `this job description:\n"${jobDescription}"` : `the role "${role}"`;
+    const prompt = `
+        You are an expert recruiter. Review the resume below against ${target}
+
+        Resume:
+        "${resumeText}"
+
+        Base every point only on what the resume actually says. Be honest and specific.
+        Return ONLY valid JSON with this structure:
+        {
+            "jobTitle": "the job title being applied for",
+            "fitScore": 0, // 0-100, how well the resume fits
+            "experienceLevel": "Fresher, Junior, Mid-level or Senior",
+            "strengths": ["2 to 4 short points"],
+            "improvements": [{ "title": "short fix", "detail": "one sentence on how" }], // 2 to 4 items
+            "matchedSkills": ["skills in the resume that this job needs"],
+            "missingSkills": ["important skills for this job that the resume does not show"],
+            "summary": "2 to 3 sentences on overall readiness"
+        }
+    `;
+
+    const completion = await groq.chat.completions.create({
+        messages: [{ role: "user", content: prompt }],
+        model: TEXT_MODEL,
+        temperature: 0.3,
+        response_format: { type: "json_object" },
+    });
+
+    const review = JSON.parse(completion.choices[0]?.message?.content || '{}');
+    const score = Number(review.fitScore);
+    if (review.fitScore == null || !Number.isFinite(score) || !review.summary) {
+        throw new Error('AI response was missing the score or summary');
+    }
+
+    const list = (value) => (Array.isArray(value) ? value : []);
+    return {
+        jobTitle: review.jobTitle || role || 'This job',
+        fitScore: Math.max(0, Math.min(100, Math.round(score))),
+        experienceLevel: review.experienceLevel || 'Not clear',
+        strengths: list(review.strengths),
+        improvements: list(review.improvements),
+        matchedSkills: list(review.matchedSkills),
+        missingSkills: list(review.missingSkills),
+        summary: review.summary
+    };
+}
+
+/**
  * Analyzes the user's interview answers specifically
  * @param {Array} interviewData - Array of { question, userAnswer }
  * @returns {Promise<Object>} Structured feedback
@@ -171,7 +252,7 @@ async function analyzeInterview(interviewData) {
                     content: prompt,
                 },
             ],
-            model: "llama-3.3-70b-versatile",
+            model: TEXT_MODEL,
             temperature: 0.5,
             response_format: { type: "json_object" },
         });
@@ -183,6 +264,47 @@ async function analyzeInterview(interviewData) {
         console.error('Groq Interview Analysis Error:', error);
         return { error: "Analysis failed", details: error.message };
     }
+}
+
+/**
+ * Scores a live interview from its real transcript
+ * @param {Array} history - Chat history [{ role, content }]
+ * @returns {Promise<Object|null>} Feedback, or null if the user never answered
+ * @throws If the AI could not produce a usable score
+ */
+async function scoreLiveInterview(history) {
+    // Pair each question with everything the user said before the next question
+    const answers = [];
+    let question = null;
+    for (const message of history) {
+        if (message.role === 'assistant') {
+            question = message.content;
+        } else if (question !== null) {
+            answers.push({ question, userAnswer: message.content });
+            question = null;
+        } else if (answers.length > 0) {
+            answers[answers.length - 1].userAnswer += ` ${message.content}`;
+        }
+    }
+    if (answers.length === 0) return null;
+
+    const feedback = await analyzeInterview(answers);
+    const score = Number(feedback.overall_score);
+    if (feedback.error || feedback.overall_score == null || !Number.isFinite(score)) {
+        throw new Error(feedback.details || feedback.error || 'AI response had no overall score');
+    }
+
+    const reviews = Array.isArray(feedback.question_reviews) ? feedback.question_reviews : [];
+    return {
+        ...feedback,
+        overall_score: score,
+        // Show the real transcript, not the AI's retelling of it
+        question_reviews: answers.map((answer, i) => ({
+            ...reviews[i],
+            question: answer.question,
+            user_answer: answer.userAnswer
+        }))
+    };
 }
 
 /**
@@ -208,7 +330,10 @@ async function generateLiveResponse(history, context) {
             4. Keep responses concise (under 3 sentences) to maintain a natural conversation flow.
             5. Do not repeat the same question.
             6. If the user asks for clarification, provide it.
-            7. CRITICAL: ALWAYS end your response with a question or a prompt for the user to continue. Never leave the conversation open-ended.
+            7. Your reply is read aloud. Write plain spoken sentences: no markdown, lists or symbols.
+            8. Write only your own next turn. Never write several turns or answer for the candidate.
+            9. If an answer sounds cut off or unclear, ask the candidate to continue or repeat it.
+            10. CRITICAL: ALWAYS end your response with a question or a prompt for the user to continue. Never leave the conversation open-ended.
 
             Current State: The interview is in progress. Respond naturally to the user's last input.
         `;
@@ -220,9 +345,11 @@ async function generateLiveResponse(history, context) {
 
         const completion = await groq.chat.completions.create({
             messages: messages,
-            model: "llama-3.3-70b-versatile",
+            model: TEXT_MODEL,
             temperature: 0.6,
-            max_tokens: 150
+            // The model spends some of these tokens on hidden reasoning before it replies
+            reasoning_effort: "low",
+            max_completion_tokens: 1024
         });
 
         return completion.choices[0]?.message?.content || "I didn't quite catch that. Could you repeat?";
@@ -266,4 +393,4 @@ async function analyzeScreenContent(imageBase64) {
     }
 }
 
-module.exports = { decodeResume, analyzeInterview, generateLiveResponse, analyzeScreenContent };
+module.exports = { decodeResume, transcribeAnswer, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };

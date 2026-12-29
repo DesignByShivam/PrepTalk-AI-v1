@@ -1,4 +1,4 @@
-const { generateLiveResponse, analyzeScreenContent } = require('../utils/ai');
+const { generateLiveResponse, analyzeScreenContent, scoreLiveInterview } = require('../utils/ai');
 
 // Store active interview sessions
 // Map<socketId, { context: Object, history: Array }>
@@ -79,21 +79,26 @@ module.exports = (io) => {
         });
 
         // End interview and generate report
-        socket.on('end_interview', () => {
+        socket.on('end_interview', async () => {
             const session = sessions.get(socket.id);
-            if (session) {
-                console.log(`Ending interview for ${socket.id}`);
+            if (!session || session.isScoring) return;
 
-                // Generate detailed report (Mock logic for now, can be expanded)
-                const report = {
-                    duration: Math.floor((Date.now() - session.startTime) / 1000),
-                    messageCount: session.history.length,
-                    feedback: "Good engagement. Technical answers were accurate.", // TODO: Generate via AI
-                    history: session.history
-                };
+            console.log(`Ending interview for ${socket.id}`);
+            session.isScoring = true;
+            const duration = Math.floor((Date.now() - session.startTime) / 1000);
+            const history = [...session.history];
 
-                socket.emit('interview_report', report);
+            try {
+                const feedback = await scoreLiveInterview(history);
+                socket.emit('interview_report', { duration, messageCount: history.length, feedback, history });
                 sessions.delete(socket.id);
+            } catch (error) {
+                console.error('Interview Scoring Error:', error);
+                // Keep the session so the user can press End Session again
+                session.isScoring = false;
+                socket.emit('interview_report_error', {
+                    message: 'We could not score your interview. Please press End Session to try again.'
+                });
             }
         });
 
