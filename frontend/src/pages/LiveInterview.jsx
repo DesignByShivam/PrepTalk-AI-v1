@@ -9,7 +9,7 @@ import { recordAnswer } from '../utils/answerRecorder';
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
 // Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
-const APP_VERSION = '1.4';
+const APP_VERSION = '1.5';
 
 // People pause to think, so silence alone doesn't end an answer:
 const LISTENING_HINT_MS = 2500; // show "I'm listening"
@@ -534,6 +534,7 @@ const LiveInterview = () => {
         socketRef.current = newSocket;
         setSocket(newSocket);
         setIsLobby(false); // Switch to Active View
+        window.scrollTo(0, 0);
 
         newSocket.on('connect', () => {
             console.log("Socket connected:", newSocket.id);
@@ -991,7 +992,7 @@ const LiveInterview = () => {
 
     // ACTIVE INTERVIEW VIEW (Light Theme)
     return (
-        <div className="h-screen bg-gray-50 text-gray-900 flex flex-col overflow-hidden font-display">
+        <div className="h-[calc(100vh-4rem)] bg-gray-50 text-gray-900 flex flex-col overflow-hidden font-display">
             {/* Top Bar */}
             <div className="h-16 border-b border-gray-200 flex items-center justify-between px-6 bg-white/80 backdrop-blur-sm z-30 relative shadow-sm">
                 <div className="flex items-center gap-3">
@@ -1011,12 +1012,6 @@ const LiveInterview = () => {
                 <div className="flex flex-col items-center justify-center bg-white rounded-3xl border border-gray-200 relative overflow-hidden shadow-sm">
                     {/* removed dark gradients */}
                     <AIAvatar isSpeaking={aiState === 'speaking'} isListening={aiState === 'listening'} isThinking={aiState === 'thinking'} />
-
-                    {hint && (
-                        <div role="status" className="absolute top-4 left-1/2 -translate-x-1/2 z-30 w-max max-w-[90%] px-4 py-2 rounded-full bg-green-50 border border-green-200 text-green-700 text-sm font-bold shadow-sm">
-                            {hint}
-                        </div>
-                    )}
 
                     {/* Captions / Chat Bubble */}
                     {(aiResponseText || currentTranscript || subtitle.text) && (
@@ -1094,6 +1089,11 @@ const LiveInterview = () => {
 
             {/* Bottom Controls */}
             <div className="h-24 bg-white border-t border-gray-200 flex items-center justify-center gap-6 relative px-8 shadow-[0_-5px_20px_rgba(0,0,0,0.05)]">
+                {hint && (
+                    <div role="status" className="absolute bottom-full mb-3 left-1/2 -translate-x-1/2 z-40 w-max max-w-[90%] px-4 py-2 rounded-full bg-green-50 border border-green-200 text-green-700 text-sm font-bold shadow-lg">
+                        {hint}
+                    </div>
+                )}
 
                 <button
                     onClick={toggleMic}
