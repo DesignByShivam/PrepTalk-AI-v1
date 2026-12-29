@@ -19,13 +19,15 @@ try {
 }
 
 const { parseResume } = require('./utils/parser');
-const { decodeResume, reviewResume, transcribeAnswer } = require('./utils/ai');
+const { decodeResume, isAnswerFinished, reviewResume, transcribeAnswer } = require('./utils/ai');
 const { generateQuestions } = require('./utils/questions');
 const { TEXT_MODEL } = require('./utils/models');
 
 const http = require('http');
 const { Server } = require('socket.io');
 const initSocket = require('./controllers/socketController');
+
+const APP_VERSION = '1.4'; // Keep in step with frontend/src/pages/LiveInterview.jsx
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -126,12 +128,23 @@ app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
         if (!req.file) {
             return res.status(400).json({ success: false, message: 'No audio uploaded.' });
         }
-        const { jobRole, studentName } = req.body;
-        const text = await transcribeAnswer(req.file.buffer, req.file.originalname, { jobRole, studentName });
+        const text = await transcribeAnswer(req.file.buffer, req.file.originalname, req.body.question);
         res.json({ success: true, text });
     } catch (error) {
         console.error('Transcription Error:', error);
         res.status(502).json({ success: false, message: 'Could not transcribe the answer.' });
+    }
+});
+
+// Endpoint: Has the candidate finished answering, or are they still thinking?
+app.post('/api/answer-finished', async (req, res) => {
+    try {
+        const { question, answer } = req.body;
+        if (!answer) return res.status(400).json({ success: false, message: 'No answer given.' });
+        res.json({ success: true, finished: await isAnswerFinished(question || '', answer) });
+    } catch (error) {
+        console.error('Answer Check Error:', error);
+        res.status(502).json({ success: false, message: 'Could not check the answer.' });
     }
 });
 
@@ -251,6 +264,7 @@ app.post('/api/auth/verify-otp', (req, res) => {
 });
 
 httpServer.listen(PORT, () => {
+    console.log(`PrepTalk version ${APP_VERSION}`);
     console.log(`Server running on http://localhost:${PORT}`);
     console.log(`Socket.IO Server running`);
     console.log(`AI Engine: Groq (${TEXT_MODEL})`);
