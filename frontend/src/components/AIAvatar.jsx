@@ -1,7 +1,7 @@
 import React from 'react';
 import avatarImage from '../assets/ai-avatar.png';
 
-const AIAvatar = ({ isSpeaking, isListening }) => {
+const AIAvatar = ({ isSpeaking, isListening, isThinking }) => {
     return (
         <div className="relative flex items-center justify-center w-64 h-64 md:w-80 md:h-80 transition-all duration-300">
             {/* Outer Pulse Ring - Speaking */}
@@ -44,7 +44,7 @@ const AIAvatar = ({ isSpeaking, isListening }) => {
 
             {/* Status Label */}
             <div className={`absolute -bottom-12 px-4 py-1 rounded-full text-xs font-bold uppercase tracking-widest border transition-all ${isSpeaking ? 'bg-primary text-white border-primary' : isListening ? 'bg-green-500/10 text-green-400 border-green-500/20' : 'bg-gray-800 text-gray-400 border-gray-700'}`}>
-                {isSpeaking ? 'Speaking...' : isListening ? 'Listening...' : 'AI Ready'}
+                {isSpeaking ? 'Speaking...' : isListening ? 'Listening...' : isThinking ? 'Thinking...' : 'AI Ready'}
             </div>
         </div>
     );

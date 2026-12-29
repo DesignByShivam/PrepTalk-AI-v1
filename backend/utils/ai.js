@@ -1,6 +1,6 @@
 const Groq = require("groq-sdk");
 require('dotenv').config();
-const { TEXT_MODEL } = require('./models');
+const { TEXT_MODEL, SPEECH_MODEL } = require('./models');
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
@@ -113,6 +113,31 @@ async function decodeResume(resumeText, targetRole) {
             assessment: `AI Service unavailable: ${error.message}`
         };
     }
+}
+
+/**
+ * Turns a recorded interview answer into text
+ * @param {Buffer} audio
+ * @param {string} filename - Its extension tells Groq the audio format
+ * @param {{ jobRole?: string, studentName?: string }} context - Helps with names and job terms
+ * @returns {Promise<string>} Empty if there was no speech
+ */
+async function transcribeAnswer(audio, filename, { jobRole, studentName }) {
+    const transcription = await groq.audio.transcriptions.create({
+        file: await Groq.toFile(audio, filename),
+        model: SPEECH_MODEL,
+        language: 'en',
+        prompt: `Job interview for ${jobRole || 'a job'}. The candidate is ${studentName || 'a student'}.`,
+        response_format: 'verbose_json'
+    });
+
+    // The model can invent words for silence, so drop the parts it doubts were speech
+    if (!Array.isArray(transcription.segments)) return (transcription.text || '').trim();
+    return transcription.segments
+        .filter(segment => !(segment.no_speech_prob > 0.6 && segment.avg_logprob < -0.5))
+        .map(segment => segment.text.trim())
+        .join(' ')
+        .trim();
 }
 
 /**
@@ -305,7 +330,10 @@ async function generateLiveResponse(history, context) {
             4. Keep responses concise (under 3 sentences) to maintain a natural conversation flow.
             5. Do not repeat the same question.
             6. If the user asks for clarification, provide it.
-            7. CRITICAL: ALWAYS end your response with a question or a prompt for the user to continue. Never leave the conversation open-ended.
+            7. Your reply is read aloud. Write plain spoken sentences: no markdown, lists or symbols.
+            8. Write only your own next turn. Never write several turns or answer for the candidate.
+            9. If an answer sounds cut off or unclear, ask the candidate to continue or repeat it.
+            10. CRITICAL: ALWAYS end your response with a question or a prompt for the user to continue. Never leave the conversation open-ended.
 
             Current State: The interview is in progress. Respond naturally to the user's last input.
         `;
@@ -365,4 +393,4 @@ async function analyzeScreenContent(imageBase64) {
     }
 }
 
-module.exports = { decodeResume, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };
+module.exports = { decodeResume, transcribeAnswer, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };

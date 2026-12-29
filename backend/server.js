@@ -19,7 +19,7 @@ try {
 }
 
 const { parseResume } = require('./utils/parser');
-const { decodeResume, reviewResume } = require('./utils/ai');
+const { decodeResume, reviewResume, transcribeAnswer } = require('./utils/ai');
 const { generateQuestions } = require('./utils/questions');
 const { TEXT_MODEL } = require('./utils/models');
 
@@ -117,6 +117,21 @@ app.post('/api/upload', upload.single('resume'), async (req, res) => {
     } catch (error) {
         console.error('Upload Error:', error);
         res.status(500).json({ success: false, message: 'Server error during upload/parsing.' });
+    }
+});
+
+// Endpoint: Turn a spoken interview answer into text
+app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: 'No audio uploaded.' });
+        }
+        const { jobRole, studentName } = req.body;
+        const text = await transcribeAnswer(req.file.buffer, req.file.originalname, { jobRole, studentName });
+        res.json({ success: true, text });
+    } catch (error) {
+        console.error('Transcription Error:', error);
+        res.status(502).json({ success: false, message: 'Could not transcribe the answer.' });
     }
 });
 

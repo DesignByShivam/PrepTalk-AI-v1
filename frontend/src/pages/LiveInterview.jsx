@@ -1,10 +1,18 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import io from 'socket.io-client';
+import axios from 'axios';
 import AIAvatar from '../components/AIAvatar';
 import db from '../utils/db';
+import { recordAnswer } from '../utils/answerRecorder';
 
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
+
+// How long the user must be quiet before their answer counts as finished
+const ANSWER_PAUSE_MS = 3000;
+// Voice needed before we treat sound as speech, so clicks and coughs don't count
+const MIN_VOICE_MS = 500;
+const TICK_MS = 100;
 
 const LiveInterview = () => {
     const location = useLocation();
@@ -34,14 +42,16 @@ const LiveInterview = () => {
     const [timeLeft, setTimeLeft] = useState((duration || 15) * 60); // Use passed duration or default 15
 
     // AI State
-    const [aiState, setAiState] = useState('idle'); // idle, listening, speaking
+    const [aiState, setAiState] = useState('idle'); // idle, listening, thinking, speaking
     const [currentTranscript, setCurrentTranscript] = useState('');
     const [aiResponseText, setAiResponseText] = useState('');
-    const silenceTimerRef = useRef(null);
     const [isEnding, setIsEnding] = useState(false);
     // Live copies of state for speech and socket callbacks, which otherwise see old values
     const endingRef = useRef(false);
-    const transcriptRef = useRef('');
+    const socketRef = useRef(null);
+    const answerRef = useRef(null); // The answer being spoken now, or null
+    const submittingRef = useRef(null); // Promise while an answer is being transcribed and sent
+    const captionsOnRef = useRef(true); // Off if Chrome's live captions fail; recording still works
     const speakingRef = useRef(false);
     const micOnRef = useRef(false);
     micOnRef.current = micOn;
@@ -247,8 +257,113 @@ const LiveInterview = () => {
     };
 
     const startListening = () => {
-        if (!recognitionRef.current || !micOnRef.current || speakingRef.current || endingRef.current) return;
+        if (!socketRef.current || !micOnRef.current || speakingRef.current || endingRef.current) return;
+        if (!answerRef.current) beginAnswer();
+        answerRef.current.lastSound = Date.now(); // Unmuting shouldn't count the muted time as a pause
+        setAiState('listening');
+        startCaptions();
+    };
+
+    const startCaptions = () => {
+        if (!recognitionRef.current || !captionsOnRef.current || !answerRef.current) return;
+        if (!micOnRef.current || endingRef.current) return;
         startRecognition(recognitionRef.current);
+    };
+
+    const getMicLevel = () => {
+        const analyser = analyserRef.current;
+        if (!analyser) return 0;
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        analyser.getByteFrequencyData(data);
+        return data.reduce((sum, value) => sum + value, 0) / data.length;
+    };
+
+    // Records the whole answer. Chrome's captions stop at every short pause and miss words,
+    // so they are only shown live and used as a backup.
+    const beginAnswer = () => {
+        audioContextRef.current?.resume();
+        const track = getLiveMicTrack();
+        const answer = {
+            track,
+            recorder: recordAnswer(track),
+            recordingSince: Date.now(),
+            savedCaptions: '',
+            captions: '',
+            voiceMs: 0,
+            noiseLevel: 4,
+            lastSound: Date.now()
+        };
+        answer.timer = setInterval(() => checkAnswer(answer), TICK_MS);
+        answerRef.current = answer;
+    };
+
+    const getCaptions = (answer) => `${answer.savedCaptions} ${answer.captions}`.trim();
+    const hasSpeech = (answer) => answer.voiceMs >= MIN_VOICE_MS || getCaptions(answer).length > 0;
+
+    // Runs while the user answers, and sends the answer once they have really stopped
+    const checkAnswer = (answer) => {
+        if (!micOnRef.current) return;
+        const now = Date.now();
+
+        // Follow the room's background noise: drop at once, rise slowly
+        const level = getMicLevel();
+        const isVoice = level > Math.max(12, answer.noiseLevel * 1.8);
+        answer.noiseLevel = Math.min(level, answer.noiseLevel * 1.01 + 0.02);
+        if (isVoice) {
+            answer.voiceMs += TICK_MS;
+            answer.lastSound = now;
+        }
+
+        if (hasSpeech(answer)) {
+            if (now - answer.lastSound >= ANSWER_PAUSE_MS) submitAnswer();
+        } else if (!isVoice && now - answer.recordingSince > 15000) {
+            // Still thinking: don't keep recording the silence
+            answer.recorder?.restart();
+            answer.recordingSince = now;
+            answer.voiceMs = 0;
+        }
+    };
+
+    // Turns the recording into text on the backend, or falls back to the live captions
+    const transcribeAnswer = async (answer) => {
+        const captions = getCaptions(answer);
+        const audio = await answer.recorder?.stop();
+        if (!hasSpeech(answer)) return { text: '' };
+        // A mic that was unplugged midway only recorded part of the answer
+        if (!audio || answer.track.readyState !== 'live') return { text: captions };
+
+        try {
+            const formData = new FormData();
+            formData.append('audio', audio, audio.type.includes('mp4') ? 'answer.mp4' : 'answer.webm');
+            formData.append('jobRole', jobRole);
+            formData.append('studentName', db.getCurrentUser()?.name || '');
+            const { data } = await axios.post(`${ENDPOINT}/api/transcribe`, formData, { timeout: 20000 });
+            return { text: data.text || captions };
+        } catch (err) {
+            console.error("Transcription Error:", err);
+            return { text: captions, failed: true };
+        }
+    };
+
+    const submitAnswer = () => {
+        const answer = answerRef.current;
+        answerRef.current = null;
+        clearInterval(answer.timer);
+        recognitionRef.current?.abort();
+        setAiState('thinking');
+
+        submittingRef.current = transcribeAnswer(answer).then(({ text, failed }) => {
+            submittingRef.current = null;
+            setCurrentTranscript('');
+            // Don't send empty or very short noise
+            if (text.trim().length > 1) {
+                socketRef.current?.emit('user_audio_text', { text });
+                setSubtitle({ text, type: 'user' }); // Show what the AI received until it replies
+                return;
+            }
+            if (failed) setSubtitle({ text: 'Your answer could not be processed. Please say it again.', type: 'system' });
+            startListening();
+        });
     };
 
     // Test Mic Function (Lobby)
@@ -261,7 +376,7 @@ const LiveInterview = () => {
         setTestResult(null);
 
         const recognition = new window.webkitSpeechRecognition();
-        recognition.lang = 'en-US';
+        recognition.lang = 'en-IN';
         recognition.continuous = false;
         recognition.interimResults = false;
 
@@ -308,19 +423,16 @@ const LiveInterview = () => {
     };
 
     // End the session: stop talking and listening, then wait for the scored report
-    const endInterview = () => {
-        if (!socket?.connected || endingRef.current) return;
+    const endInterview = async () => {
+        const activeSocket = socketRef.current;
+        if (!activeSocket?.connected || endingRef.current) return;
         endingRef.current = true;
         setIsEnding(true);
-        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
         speechSynthesis.cancel();
-        recognitionRef.current?.stop();
         // Include an answer the user was still giving
-        if (transcriptRef.current.trim().length > 1) {
-            socket.emit('user_audio_text', { text: transcriptRef.current });
-            transcriptRef.current = '';
-        }
-        socket.emit('end_interview');
+        if (answerRef.current) submitAnswer();
+        await submittingRef.current;
+        activeSocket.emit('end_interview');
     };
 
     const stopEnding = () => {
@@ -344,6 +456,7 @@ const LiveInterview = () => {
         if (!micReady) return;
 
         const newSocket = io(ENDPOINT);
+        socketRef.current = newSocket;
         setSocket(newSocket);
         setIsLobby(false); // Switch to Active View
 
@@ -458,26 +571,21 @@ const LiveInterview = () => {
         const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (SpeechRecognition) {
             const recognition = new SpeechRecognition();
-            recognition.continuous = false;
+            recognition.continuous = true; // Keep going through short pauses
             recognition.interimResults = true;
-            recognition.lang = 'en-US'; // Ideally 'en-IN' but US is often more accurate for general recognition
-
-            recognition.onstart = () => {
-                setAiState('listening');
-                resetSilenceTimer();
-            };
+            recognition.lang = 'en-IN';
 
             recognition.onresult = (event) => {
-                const transcript = Array.from(event.results)
-                    .map(result => result[0])
-                    .map(result => result.transcript)
-                    .join('');
+                const answer = answerRef.current;
+                if (!answer) return;
+                answer.captions = Array.from(event.results)
+                    .map(result => result[0].transcript.trim())
+                    .join(' ');
+                answer.lastSound = Date.now();
 
-                if (speakingRef.current || endingRef.current) return;
-                transcriptRef.current = transcript;
-                setCurrentTranscript(transcript);
-                setSubtitle({ text: transcript, type: 'user' }); // Live subtitles
-                resetSilenceTimer();
+                const text = getCaptions(answer);
+                setCurrentTranscript(text);
+                setSubtitle({ text, type: 'user' }); // Live subtitles
             };
 
             recognition.onerror = (event) => {
@@ -487,34 +595,19 @@ const LiveInterview = () => {
                     useMicTrackRef.current = false; // onend retries with the default mic
                     return;
                 }
-                const messages = {
-                    'not-allowed': 'Chrome is blocking the microphone. Allow it from the icon next to the web address, then press the mic button.',
-                    'audio-capture': 'No microphone found. Connect one, then press the mic button.',
-                    'network': 'Chrome could not reach its speech service. Check your internet, then press the mic button.'
-                };
-                micOnRef.current = false; // Stop retrying until the user presses the mic button
-                setMicOn(false);
-                setAiState('idle');
-                setSubtitle({ text: messages[event.error] || `Speech recognition failed (${event.error}). Press the mic button to try again.`, type: 'system' });
+                captionsOnRef.current = false; // The recording still captures the answer
             };
 
             recognition.onend = () => {
-                if (endingRef.current) return;
-                // Determine if we should restart listening
-                // If AI is NOT speaking and Mic is ON, we should be listening
-                if (!speakingRef.current && micOnRef.current) {
-                    if (transcriptRef.current.trim().length > 0) {
-                        handleSendAnswer();
-                    } else {
-                        // Just silence, restart listening
-                        setTimeout(startListening, 250);
-                    }
-                }
+                // Chrome ends captions now and then: keep the text so far and carry on
+                const answer = answerRef.current;
+                if (!answer) return;
+                answer.savedCaptions = getCaptions(answer);
+                answer.captions = '';
+                setTimeout(startCaptions, 250);
             };
 
             recognitionRef.current = recognition;
-        } else {
-            setSubtitle({ text: 'This browser cannot turn speech into text. Please use Google Chrome.', type: 'system' });
         }
 
         // Leaving the page: stop talking, listening and the session
@@ -527,26 +620,16 @@ const LiveInterview = () => {
                 recognitionRef.current.abort();
                 recognitionRef.current = null;
             }
+            if (answerRef.current) {
+                clearInterval(answerRef.current.timer);
+                answerRef.current.recorder?.stop();
+                answerRef.current = null;
+            }
+            socketRef.current = null;
             socket?.off('disconnect');
             socket?.disconnect();
         };
     }, [socket, isLobby]);
-
-    // Silence Nudge Logic
-    const resetSilenceTimer = () => {
-        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-
-        // If user is silent for 8 seconds while "listening", nudge them
-        silenceTimerRef.current = setTimeout(() => {
-            if (aiState === 'listening' && !currentTranscript.trim()) {
-                // Nudge
-                const nudges = ["Are you there?", "I'm listening.", "Take your time, but please let me know your thoughts."];
-                speakResponse(nudges[Math.floor(Math.random() * nudges.length)]);
-                // This will set state to speaking, then idle, then re-trigger listening?
-                // We rely on speakResponse.onEnd to set IDLE.
-            }
-        }, 8000);
-    };
 
     // Don't interrupt AI
     const toggleMic = async () => {
@@ -596,24 +679,6 @@ const LiveInterview = () => {
             const text = 'The camera could not start. Allow it from the icon next to the web address, and close other apps using it.';
             setMediaError(text);
             setSubtitle({ text, type: 'system' });
-        }
-    };
-
-    const handleSendAnswer = () => {
-        if (!socket) return;
-        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-
-        const textToSend = transcriptRef.current;
-        transcriptRef.current = '';
-        // Don't send empty or very short noise
-        if (textToSend.trim().length > 1) {
-            socket.emit('user_audio_text', { text: textToSend });
-            setCurrentTranscript('');
-            setSubtitle({ text: '', type: '' });
-            // AI will respond, causing state -> speaking, which handles the loop
-        } else {
-            // Restart listening if it was just noise
-            startListening();
         }
     };
 
@@ -866,7 +931,7 @@ const LiveInterview = () => {
                 {/* Left: AI Avatar */}
                 <div className="flex flex-col items-center justify-center bg-white rounded-3xl border border-gray-200 relative overflow-hidden shadow-sm">
                     {/* removed dark gradients */}
-                    <AIAvatar isSpeaking={aiState === 'speaking'} isListening={aiState === 'listening'} />
+                    <AIAvatar isSpeaking={aiState === 'speaking'} isListening={aiState === 'listening'} isThinking={aiState === 'thinking'} />
 
                     {/* Captions / Chat Bubble */}
                     {(aiResponseText || currentTranscript || subtitle.text) && (
