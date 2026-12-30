@@ -407,6 +407,41 @@ const InterviewRoom = ({ analysis, questions, role }) => {
 }
 
 // Sub-component: Feedback View
+const JOB_MATCH_STYLES = {
+    'Shown well': 'bg-green-100 text-green-700',
+    'Partly shown': 'bg-yellow-100 text-yellow-700',
+    'Not shown': 'bg-red-100 text-red-700',
+    'Not asked': 'bg-gray-100 text-gray-600'
+}
+
+// Sub-component: How well the answers met the job description's requirements
+const JobMatch = ({ match }) => {
+    const askedCount = match.requirements.filter(requirement => requirement.status !== 'Not asked').length
+
+    return (
+        <div className="bg-white dark:bg-[#1c1829] p-6 md:p-8 rounded-2xl border border-[#dedce5] dark:border-white/5 shadow-sm break-inside-avoid">
+            <div className="flex items-start justify-between gap-4 mb-6">
+                <div>
+                    <h3 className="text-xl font-bold">Match With the Job Requirements</h3>
+                    <p className="text-sm text-[#6c6388] dark:text-white/60 mt-1">Based on the {askedCount} of {match.requirements.length} requirements covered in this interview.</p>
+                </div>
+                {match.score !== null && <span className="text-3xl font-black text-primary">{match.score}%</span>}
+            </div>
+            <ul className="space-y-4">
+                {match.requirements.map((requirement, i) => (
+                    <li key={i} className="flex items-start justify-between gap-4 text-sm">
+                        <div>
+                            <p className="font-bold">{requirement.name}</p>
+                            {requirement.evidence && <p className="text-[#6c6388] dark:text-white/70">{requirement.evidence}</p>}
+                        </div>
+                        <span className={`shrink-0 px-3 py-1 rounded-full text-xs font-bold ${JOB_MATCH_STYLES[requirement.status]}`}>{requirement.status}</span>
+                    </li>
+                ))}
+            </ul>
+        </div>
+    )
+}
+
 const FeedbackView = ({ feedback, role }) => {
     const navigate = useNavigate()
 
@@ -537,6 +572,8 @@ const FeedbackView = ({ feedback, role }) => {
                     </div>
                 </div>
 
+                {feedback.job_match && <JobMatch match={feedback.job_match} />}
+
                 {/* Detailed Breakdown */}
                 <div className="space-y-6">
                     <h3 className="text-xl font-bold px-2">Question Breakdown</h3>
@@ -631,9 +668,9 @@ const InterviewMenu = () => {
                                     <p className="text-[#6c6388] dark:text-gray-400 text-base font-normal leading-relaxed mb-8 flex-1">
                                         Align your practice with a specific job description for highly targeted preparation and relevancy.
                                     </p>
-                                    <button className="w-full h-12 rounded-xl bg-primary text-white font-bold tracking-wide hover:bg-primary/90 transition-all flex items-center justify-center gap-2">
+                                    <Link to="/job-interview" className="w-full h-12 rounded-xl bg-primary text-white font-bold tracking-wide hover:bg-primary/90 transition-all flex items-center justify-center gap-2">
                                         Paste Job Description
-                                    </button>
+                                    </Link>
                                 </div>
                             </div>
                             <div className="flex items-center gap-2 group cursor-help bg-white dark:bg-white/5 px-4 py-2 rounded-full border border-[#f1f0f4] dark:border-white/10 shadow-sm transition-all">

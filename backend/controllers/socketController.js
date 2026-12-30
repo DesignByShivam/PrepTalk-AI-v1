@@ -1,5 +1,6 @@
 const { generateLiveResponse, analyzeScreenContent, scoreLiveInterview } = require('../utils/ai');
 const { getCompany } = require('../utils/companies');
+const { getJob } = require('../utils/jobs');
 
 // Store active interview sessions
 // Map<socketId, { context: Object, history: Array }>
@@ -13,18 +14,23 @@ module.exports = (io) => {
         socket.on('start_interview', async (data) => {
             const { resumeText, jobRole, studentName } = data;
             const company = getCompany(data.company);
+            const job = getJob(data.job);
             console.log(`Starting interview for ${studentName} (${jobRole}${company ? `, ${company.name} style` : ''})`);
 
             sessions.set(socket.id, {
-                context: { resumeText, jobRole, studentName, company },
+                context: { resumeText, jobRole, studentName, company, job },
                 history: [],
                 startTime: Date.now()
             });
 
             // Send initial greeting
-            const greeting = company
-                ? `Hello ${studentName}, I'm your AI interviewer. Today we'll practise an interview in the style of ${company.name}, for the ${jobRole} role. ${resumeText ? "I've read your resume. " : ''}To start, please introduce yourself.`
-                : `Hello ${studentName}, I'm your AI interviewer for the ${jobRole} position. I've reviewed your resume. Shall we begin with a brief introduction?`;
+            const resumeNote = resumeText ? "I've read your resume. " : '';
+            let greeting = `Hello ${studentName}, I'm your AI interviewer for the ${jobRole} position. I've reviewed your resume. Shall we begin with a brief introduction?`;
+            if (company) {
+                greeting = `Hello ${studentName}, I'm your AI interviewer. Today we'll practise an interview in the style of ${company.name}, for the ${jobRole} role. ${resumeNote}To start, please introduce yourself.`;
+            } else if (job) {
+                greeting = `Hello ${studentName}, I'm your AI interviewer. I've read the job description for the ${jobRole} role, and my questions will follow what it asks for. ${resumeNote}To start, please introduce yourself.`;
+            }
 
             // Add to history
             const session = sessions.get(socket.id);

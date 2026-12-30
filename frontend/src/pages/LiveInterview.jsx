@@ -10,7 +10,7 @@ import { getSavedMic, saveMic } from '../utils/savedMic';
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
 // Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
-const APP_VERSION = '1.10';
+const APP_VERSION = '1.11';
 
 // People pause to think, so silence alone doesn't end an answer:
 const LISTENING_HINT_MS = 2500; // show "I'm listening"
@@ -25,8 +25,10 @@ const TRANSCRIBE_TIMEOUT_MS = 8000;
 const LiveInterview = () => {
     const location = useLocation();
     const navigate = useNavigate();
-    const { jobRole, resumeText, duration, company } = location.state || {};
-    const interviewTitle = company ? `${jobRole} (${company.name} style)` : jobRole;
+    const { jobRole, resumeText, duration, company, job } = location.state || {};
+    let interviewTitle = jobRole;
+    if (company) interviewTitle = `${jobRole} (${company.name} style)`;
+    else if (job) interviewTitle = `${jobRole} (job-specific)`;
 
     const [socket, setSocket] = useState(null);
     const [isConnected, setIsConnected] = useState(false);
@@ -569,7 +571,8 @@ const LiveInterview = () => {
                 studentName: currentUser.name || "Candidate",
                 jobRole: jobRole,
                 resumeText,
-                company
+                company,
+                job
             });
         });
 
@@ -614,7 +617,7 @@ const LiveInterview = () => {
                 questions: report.history.filter(m => m.role === 'assistant').map(m => ({ question: m.content })),
                 answers: report.history.filter(m => m.role === 'user').map(m => ({ userAnswer: m.content })),
                 duration: report.duration,
-                type: company ? "Company-Based" : "Live Video"
+                type: company ? "Company-Based" : job ? "Job-Specific" : "Live Video"
             });
 
             navigate('/interview', { state: { feedback: feedbackData, role: interviewTitle || "Live Interview" } });
@@ -1027,6 +1030,17 @@ const LiveInterview = () => {
                                     <div>
                                         <p className="font-bold text-sm text-gray-900">Interview Style</p>
                                         <p className="text-xs text-gray-500">{company.name}, {company.difficulty.toLowerCase()} level</p>
+                                    </div>
+                                </div>
+                            )}
+                            {job && (
+                                <div className="flex items-center gap-4 p-4 bg-white rounded-2xl border border-gray-100 shadow-sm">
+                                    <div className="w-10 h-10 rounded-full bg-green-50 flex items-center justify-center text-green-600">
+                                        <span className="material-symbols-outlined">checklist</span>
+                                    </div>
+                                    <div>
+                                        <p className="font-bold text-sm text-gray-900">Based On</p>
+                                        <p className="text-xs text-gray-500">Job description, {job.requirements.length} requirements</p>
                                     </div>
                                 </div>
                             )}

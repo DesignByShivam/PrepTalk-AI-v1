@@ -2,19 +2,10 @@ import React, { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import { JOB_DOMAINS } from '../utils/jobRoles'
+import { StepTitle, ResumeStep, DurationStep, readResume, selectStyle, optionStyle } from '../components/InterviewSetup'
 
 const API = 'http://localhost:5005/api'
 const OTHER = 'other'
-
-const selectStyle = 'w-full h-14 rounded-xl border border-[#dedce5] dark:border-white/10 bg-white dark:bg-background-dark text-[#131118] dark:text-white px-4 focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all outline-none disabled:cursor-not-allowed disabled:bg-gray-100 dark:disabled:bg-white/5'
-const optionStyle = (selected) => `rounded-xl border-2 font-bold transition-all ${selected ? 'border-primary bg-primary/5 dark:bg-primary/20 text-primary' : 'border-[#dedce5] dark:border-white/10 hover:border-primary/50 text-[#6c6388] dark:text-white/60'}`
-
-const StepTitle = ({ icon, children }) => (
-    <h3 className="text-[#131118] dark:text-white text-lg font-bold mb-4 flex items-center gap-2">
-        <span className="material-symbols-outlined text-primary">{icon}</span>
-        {children}
-    </h3>
-)
 
 const CompanyInterview = () => {
     const navigate = useNavigate()
@@ -62,13 +53,7 @@ const CompanyInterview = () => {
 
         setLoading(true)
         try {
-            let resumeText = ''
-            if (resumeFile) {
-                const formData = new FormData()
-                formData.append('resume', resumeFile)
-                const { data } = await axios.post(`${API}/read-resume`, formData)
-                resumeText = data.resumeText
-            }
+            const resumeText = await readResume(resumeFile)
             navigate('/live-interview', {
                 state: {
                     jobRole: role,
@@ -182,44 +167,8 @@ const CompanyInterview = () => {
                             </div>
                         </section>
 
-                        <section>
-                            <StepTitle icon="description">Step 3: Resume (optional)</StepTitle>
-                            <div className="flex items-center gap-3">
-                                <label className={`flex-1 min-w-0 flex items-center gap-3 rounded-xl border-2 border-dashed px-5 py-4 cursor-pointer transition-all hover:border-primary/50 focus-within:border-primary ${resumeFile ? 'border-primary bg-primary/5' : 'border-[#dedce5] dark:border-white/10'}`}>
-                                    <span className={`material-symbols-outlined ${resumeFile ? 'text-primary' : 'text-[#6c6388]'}`}>{resumeFile ? 'task' : 'upload_file'}</span>
-                                    <span className="text-sm font-medium truncate">{resumeFile ? resumeFile.name : 'Add your resume to get questions about your own work (PDF or DOCX)'}</span>
-                                    <input
-                                        type="file"
-                                        accept=".pdf,.docx"
-                                        className="sr-only"
-                                        onChange={(e) => {
-                                            if (e.target.files[0]) setResumeFile(e.target.files[0])
-                                            e.target.value = '' // Lets the same file be chosen again after removing it
-                                        }}
-                                    />
-                                </label>
-                                {resumeFile && (
-                                    <button onClick={() => setResumeFile(null)} className="text-sm font-bold text-[#6c6388] dark:text-white/60 hover:text-red-500">Remove</button>
-                                )}
-                            </div>
-                        </section>
-
-                        <section>
-                            <StepTitle icon="schedule">Step 4: Interview Duration</StepTitle>
-                            <div className="grid grid-cols-3 gap-3">
-                                {[[10, 'Quick'], [15, 'Standard'], [30, 'In-depth']].map(([mins, label]) => (
-                                    <button
-                                        key={mins}
-                                        onClick={() => setDuration(mins)}
-                                        aria-pressed={duration === mins}
-                                        className={`flex flex-col items-center gap-1 p-3 ${optionStyle(duration === mins)}`}
-                                    >
-                                        <span className="text-[10px] uppercase tracking-wider">{label}</span>
-                                        <span className="text-sm font-black">{mins} min</span>
-                                    </button>
-                                ))}
-                            </div>
-                        </section>
+                        <ResumeStep title="Step 3: Resume (optional)" file={resumeFile} onChange={setResumeFile} />
+                        <DurationStep title="Step 4: Interview Duration" value={duration} onChange={setDuration} />
 
                         <button
                             onClick={handleStart}

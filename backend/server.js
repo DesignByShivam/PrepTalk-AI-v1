@@ -20,7 +20,7 @@ try {
 
 const { parseResume } = require('./utils/parser');
 const { TIERS, COMPANIES } = require('./utils/companies');
-const { decodeResume, isAnswerFinished, reviewResume, transcribeAnswer } = require('./utils/ai');
+const { decodeResume, isAnswerFinished, reviewResume, transcribeAnswer, analyzeJobDescription } = require('./utils/ai');
 const { generateQuestions } = require('./utils/questions');
 const { TEXT_MODEL } = require('./utils/models');
 
@@ -28,7 +28,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const initSocket = require('./controllers/socketController');
 
-const APP_VERSION = '1.10'; // Keep in step with frontend/src/pages/LiveInterview.jsx
+const APP_VERSION = '1.11'; // Keep in step with frontend/src/pages/LiveInterview.jsx
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -127,6 +127,23 @@ app.post('/api/upload', upload.single('resume'), async (req, res) => {
 app.get('/api/companies', (req, res) => {
     const tiers = Object.entries(TIERS).map(([id, { label, difficulty }]) => ({ id: Number(id), label, difficulty }));
     res.json({ success: true, tiers, companies: COMPANIES });
+});
+
+// Endpoint: Find what a job description asks for, for the job-specific interview
+app.post('/api/analyze-job', async (req, res) => {
+    try {
+        const jobDescription = String(req.body.jobDescription || '').trim().slice(0, 10000);
+        if (!jobDescription) return res.status(400).json({ success: false, message: 'Please paste a job description.' });
+
+        const job = await analyzeJobDescription(jobDescription);
+        if (!job) {
+            return res.status(422).json({ success: false, message: 'This does not look like a job description. Please paste the full text, including the required skills.' });
+        }
+        res.json({ success: true, job });
+    } catch (error) {
+        console.error('Job Analysis Error:', error);
+        res.status(502).json({ success: false, message: 'The AI could not read this job description right now. Please try again.' });
+    }
 });
 
 // Endpoint: Read the text of a resume, without an AI review
