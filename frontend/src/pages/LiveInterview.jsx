@@ -1,16 +1,15 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import io from 'socket.io-client';
-import axios from 'axios';
+import api, { API_URL, getLoginToken } from '../utils/api';
 import AIAvatar from '../components/AIAvatar';
 import db from '../utils/db';
 import { recordAnswer } from '../utils/answerRecorder';
 import { getSavedMic, saveMic } from '../utils/savedMic';
 
-const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
 // Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
-const APP_VERSION = '1.10';
+const APP_VERSION = '1.12';
 
 // People pause to think, so silence alone doesn't end an answer:
 const LISTENING_HINT_MS = 2500; // show "I'm listening"
@@ -21,12 +20,15 @@ const MAX_NUDGES = 2; // per question
 const TICK_MS = 250;
 const MAX_CAPTION_ERRORS = 3;
 const TRANSCRIBE_TIMEOUT_MS = 8000;
+const SAVE_TIMEOUT_MS = 5000;
 
 const LiveInterview = () => {
     const location = useLocation();
     const navigate = useNavigate();
-    const { jobRole, resumeText, duration, company } = location.state || {};
-    const interviewTitle = company ? `${jobRole} (${company.name} style)` : jobRole;
+    const { jobRole, resumeText, duration, company, job } = location.state || {};
+    let interviewTitle = jobRole;
+    if (company) interviewTitle = `${jobRole} (${company.name} style)`;
+    else if (job) interviewTitle = `${jobRole} (job-specific)`;
 
     const [socket, setSocket] = useState(null);
     const [isConnected, setIsConnected] = useState(false);
@@ -409,7 +411,7 @@ const LiveInterview = () => {
         const pauseStart = answer.lastSound;
         let finished = true;
         try {
-            const { data } = await axios.post(`${ENDPOINT}/api/answer-finished`,
+            const { data } = await api.post('/answer-finished',
                 { question: lastQuestionRef.current, answer: getCaptions(answer) }, { timeout: 5000 });
             finished = data.finished;
         } catch (err) {
@@ -434,7 +436,7 @@ const LiveInterview = () => {
             formData.append('question', lastQuestionRef.current);
             formData.append('name', db.getCurrentUser()?.name || '');
             formData.append('role', jobRole || '');
-            const { data } = await axios.post(`${ENDPOINT}/api/transcribe`, formData, { timeout: TRANSCRIBE_TIMEOUT_MS });
+            const { data } = await api.post('/transcribe', formData, { timeout: TRANSCRIBE_TIMEOUT_MS });
 
             const countWords = (text) => text.split(/\s+/).filter(Boolean).length;
             const isComplete = countWords(data.text) >= countWords(captions) / 2;
@@ -556,7 +558,11 @@ const LiveInterview = () => {
         joiningRef.current = false;
         if (!micReady) return;
 
-        const newSocket = io(ENDPOINT);
+        // The same id is sent again after a lost connection, so the interview continues where it stopped
+        const interviewId = crypto.randomUUID();
+        const newSocket = io(API_URL, {
+            auth: async (sendAuth) => sendAuth({ token: await getLoginToken(), interviewId })
+        });
         socketRef.current = newSocket;
         setSocket(newSocket);
         setIsLobby(false); // Switch to Active View
@@ -569,8 +575,23 @@ const LiveInterview = () => {
                 studentName: currentUser.name || "Candidate",
                 jobRole: jobRole,
                 resumeText,
-                company
+                company,
+                job,
+                duration
             });
+        });
+
+        newSocket.on('interview_blocked', (data) => {
+            newSocket.disconnect();
+            alert(data.message);
+            navigate('/dashboard');
+        });
+
+        // The login was refused, so trying again won't help
+        newSocket.on('connect_error', (error) => {
+            if (newSocket.active) return; // Socket.IO keeps trying to connect
+            alert(error.message);
+            navigate('/login');
         });
 
         newSocket.on('interview_report_error', (data) => {
@@ -581,22 +602,27 @@ const LiveInterview = () => {
         newSocket.on('disconnect', () => {
             if (endingRef.current) {
                 stopEnding();
-                alert('Connection lost before your interview could be scored.');
+                alert('Connection lost while your interview was being scored. Please wait a moment. If your report does not open, press End Session again.');
             }
         });
 
-        newSocket.on('ai_response', (data) => {
+        const showReply = (text) => {
             if (endingRef.current) return;
             setAiState('speaking');
-            setAiResponseText(data.text);
-            lastQuestionRef.current = data.text;
+            setAiResponseText(text);
+            lastQuestionRef.current = text;
             nudgesRef.current = 0;
             setHint('');
-            speakResponse(data.text);
+            speakResponse(text);
+        };
+        newSocket.on('ai_response', (data) => showReply(data.text));
+
+        // Back after a lost connection. The interviewer may have replied meanwhile
+        newSocket.on('interview_resumed', ({ lastMessage }) => {
+            if (lastMessage && lastMessage !== lastQuestionRef.current) showReply(lastMessage);
         });
 
-        newSocket.on('interview_report', (report) => {
-            console.log("Interview Ended:", report);
+        newSocket.on('interview_report', async (report) => {
             newSocket.off('disconnect');
             newSocket.disconnect();
 
@@ -608,14 +634,19 @@ const LiveInterview = () => {
 
             const feedbackData = report.feedback;
 
-            db.saveInterview({
+            // Wait for the save, so closing the page early can't lose it. A slow connection shouldn't hide the report
+            const saving = db.saveInterview({
                 role: interviewTitle || "Live Interview",
                 feedback: feedbackData,
                 questions: report.history.filter(m => m.role === 'assistant').map(m => ({ question: m.content })),
                 answers: report.history.filter(m => m.role === 'user').map(m => ({ userAnswer: m.content })),
                 duration: report.duration,
-                type: company ? "Company-Based" : "Live Video"
+                type: company ? "Company-Based" : job ? "Job-Specific" : "Live Video"
+            }).catch((error) => {
+                console.error('Save Interview Error:', error);
+                alert('Your report is ready, but we could not save it to your dashboard. Please download it as a PDF.');
             });
+            await Promise.race([saving, new Promise(resolve => setTimeout(resolve, SAVE_TIMEOUT_MS))]);
 
             navigate('/interview', { state: { feedback: feedbackData, role: interviewTitle || "Live Interview" } });
         });
@@ -840,33 +871,8 @@ const LiveInterview = () => {
                 // For now, we keep the AI visible, but maybe show an indicator
 
                 const track = stream.getVideoTracks()[0];
-                const imageCapture = new ImageCapture(track);
-
-                // Setup interval
-                const intervalId = setInterval(async () => {
-                    if (stream.active) {
-                        try {
-                            const bitmap = await imageCapture.grabFrame();
-                            // Convert to base64 (canvas hack)
-                            const canvas = document.createElement('canvas');
-                            canvas.width = bitmap.width;
-                            canvas.height = bitmap.height;
-                            const ctx = canvas.getContext('2d');
-                            ctx.drawImage(bitmap, 0, 0);
-                            const base64 = canvas.toDataURL('image/jpeg', 0.5);
-
-                            socket.emit('screen_frame', { imageBase64: base64 });
-                        } catch (e) {
-                            console.warn("Frame capture skipped", e);
-                        }
-                    } else {
-                        clearInterval(intervalId);
-                    }
-                }, 5000); // Pulse every 5s
-
                 track.onended = () => {
                     setIsScreenSharing(false);
-                    clearInterval(intervalId);
                 };
             } else {
                 // Stop sharing
@@ -1027,6 +1033,17 @@ const LiveInterview = () => {
                                     <div>
                                         <p className="font-bold text-sm text-gray-900">Interview Style</p>
                                         <p className="text-xs text-gray-500">{company.name}, {company.difficulty.toLowerCase()} level</p>
+                                    </div>
+                                </div>
+                            )}
+                            {job && (
+                                <div className="flex items-center gap-4 p-4 bg-white rounded-2xl border border-gray-100 shadow-sm">
+                                    <div className="w-10 h-10 rounded-full bg-green-50 flex items-center justify-center text-green-600">
+                                        <span className="material-symbols-outlined">checklist</span>
+                                    </div>
+                                    <div>
+                                        <p className="font-bold text-sm text-gray-900">Based On</p>
+                                        <p className="text-xs text-gray-500">Job description, {job.requirements.length} requirements</p>
                                     </div>
                                 </div>
                             )}

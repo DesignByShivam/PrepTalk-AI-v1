@@ -9,6 +9,7 @@ import Settings from './pages/Settings'
 import ResumeAnalyzer from './pages/ResumeAnalyzer'
 import MockInterview from './pages/GeneralMockInterview'
 import CompanyInterview from './pages/CompanyInterview'
+import JobInterview from './pages/JobInterview'
 import LiveInterview from './pages/LiveInterview'
 
 import AboutUs from './pages/AboutUs'
@@ -20,9 +21,17 @@ import AboutUs from './pages/AboutUs'
 import Navbar from './components/Navbar'
 import Footer from './components/Footer'
 import ProtectedRoute from './components/ProtectedRoute'
-import db from './utils/db' // Import db helper
+import db from './utils/db'
+import { wakeBackend } from './utils/api'
 
 function App() {
+    const [isReady, setIsReady] = React.useState(false)
+
+    React.useEffect(() => {
+        wakeBackend()
+        db.ready.then(() => setIsReady(true))
+    }, [])
+
     // Initialize Theme
     React.useEffect(() => {
         const savedTheme = db.getTheme()
@@ -32,6 +41,8 @@ function App() {
             document.documentElement.classList.remove('dark')
         }
     }, [])
+
+    if (!isReady) return null // Checking if the user is logged in
 
     return (
         <Router>
@@ -94,6 +105,14 @@ function App() {
                     element={
                         <ProtectedRoute>
                             <CompanyInterview />
+                        </ProtectedRoute>
+                    }
+                />
+                <Route
+                    path="/job-interview"
+                    element={
+                        <ProtectedRoute>
+                            <JobInterview />
                         </ProtectedRoute>
                     }
                 />

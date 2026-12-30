@@ -1,0 +1,16 @@
+# Settings for hosting the backend on Render's free plan
+services:
+  - type: web
+    name: preptalk-backend
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: backend
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false # Render asks for the value, so it never goes to GitHub
+      - key: ALLOWED_ORIGINS
+        sync: false # The website's address on Vercel

@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import axios from 'axios'
+import api from '../utils/api'
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024
 
@@ -59,11 +59,11 @@ const ResumeAnalyzer = () => {
             if (tab === 'general') formData.append('role', role)
             else formData.append('jobDescription', jobDescription.trim())
 
-            const { data } = await axios.post('http://localhost:5005/api/check-resume', formData)
+            const { data } = await api.post('/check-resume', formData)
             setResults(prev => ({ ...prev, [tab]: { review: data.review, resumeText: data.resumeText } }))
         } catch (err) {
             console.error('Resume Check Error:', err)
-            setError(err.response?.data?.message || 'Failed to connect to backend. Please ensure the server is running on port 5005.')
+            setError(err.response?.data?.message || 'We could not reach the server. It may be waking up, so please try again in a minute.')
         } finally {
             setLoading(false)
         }

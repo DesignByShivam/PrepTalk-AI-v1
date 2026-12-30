@@ -28,14 +28,10 @@ const Navbar = () => {
 
         checkUser();
 
-        // Listen for storage events (if user logs in/out in another tab or component updates it)
-        window.addEventListener('storage', checkUser);
-
-        // Custom event for immediate updates within the same window
+        // Sent by utils/db.js when the user logs in or out, or changes their profile
         window.addEventListener('auth-change', checkUser);
 
         return () => {
-            window.removeEventListener('storage', checkUser);
             window.removeEventListener('auth-change', checkUser);
         };
     }, []);
@@ -54,12 +50,9 @@ const Navbar = () => {
         };
     }, []);
 
-    const handleLogout = () => {
-        db.logout();
-        setUser(null);
+    const handleLogout = async () => {
+        await db.logOut();
         setIsDropdownOpen(false);
-        // Dispatch event to update navbar immediately
-        window.dispatchEvent(new Event('auth-change'));
         navigate('/');
     };
 

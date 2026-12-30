@@ -5,6 +5,8 @@ import db from '../utils/db'
 const Dashboard = () => {
     const navigate = useNavigate()
     const [interviews, setInterviews] = useState([])
+    const [isLoading, setIsLoading] = useState(true)
+    const [loadError, setLoadError] = useState(false)
     const [stats, setStats] = useState({
         totalSessions: 0,
         avgScore: 0,
@@ -13,14 +15,13 @@ const Dashboard = () => {
     })
 
     useEffect(() => {
-        const data = db.getUserInterviews()
-        setInterviews(data.reverse()) // Show newest first
+        const loadInterviews = async () => {
+            const data = await db.getUserInterviews() // Oldest first
+            setInterviews([...data].reverse()) // Show newest first
+            if (data.length === 0) return
 
-        if (data.length > 0) {
             const total = data.length
-            const lastSession = data[data.length - 1] // Last added is actually the "newest" in raw array before reverse, but let's be careful. db.save pushes to end.
-            // Actually interviews array is reversed above, so let's use data for calculations which is chronological
-
+            const lastSession = data[total - 1]
             const totalScore = data.reduce((acc, curr) => acc + (curr.feedback?.overall_score || 0), 0)
             const avg = (totalScore / total) * 10 // Convert to % roughly if out of 10
 
@@ -30,7 +31,7 @@ const Dashboard = () => {
                 const lastScore = data[total - 1].feedback.overall_score
                 const previousScores = data.slice(0, total - 1).reduce((acc, curr) => acc + curr.feedback.overall_score, 0)
                 const prevAvg = previousScores / (total - 1)
-                imp = ((lastScore - prevAvg) / prevAvg) * 100
+                if (prevAvg > 0) imp = ((lastScore - prevAvg) / prevAvg) * 100
             }
 
             setStats({
@@ -40,6 +41,13 @@ const Dashboard = () => {
                 lastDate: new Date(lastSession.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
             })
         }
+
+        loadInterviews()
+            .catch((error) => {
+                console.error('Load Interviews Error:', error)
+                setLoadError(true)
+            })
+            .finally(() => setIsLoading(false))
     }, [])
 
     const viewInterview = (interview) => {
@@ -189,7 +197,9 @@ const Dashboard = () => {
                                     {interviews.length === 0 ? (
                                         <tr>
                                             <td colSpan="4" className="px-6 py-8 text-center text-slate-500">
-                                                No interviews yet. <Link to="/mock-interview" className="text-primary font-bold hover:underline">Start one now!</Link>
+                                                {isLoading && 'Loading your interviews...'}
+                                                {loadError && 'We could not load your interviews. Please refresh the page.'}
+                                                {!isLoading && !loadError && <>No interviews yet. <Link to="/interview" className="text-primary font-bold hover:underline">Start one now!</Link></>}
                                             </td>
                                         </tr>
                                     ) : (

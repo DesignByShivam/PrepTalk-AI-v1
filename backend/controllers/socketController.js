@@ -1,114 +1,163 @@
-const { generateLiveResponse, analyzeScreenContent, scoreLiveInterview } = require('../utils/ai');
+const { generateLiveResponse, scoreLiveInterview } = require('../utils/ai');
 const { getCompany } = require('../utils/companies');
+const { getJob } = require('../utils/jobs');
+const { verifyUser } = require('../utils/auth');
+const { reserveInterview } = require('../utils/limits');
 
-// Store active interview sessions
-// Map<socketId, { context: Object, history: Array }>
-const sessions = new Map();
+const DURATIONS = [10, 15, 30];
+const RECONNECT_MS = 5 * 60 * 1000; // How long an interview waits for a user who lost connection
+const MAX_ANSWER_LENGTH = 5000;
 
-module.exports = (io) => {
+// The interview each user is taking now
+// Map<uid, { id, socket, context, history, startTime, maxAnswers, isScoring, report, cleanup }>
+const interviews = new Map();
+
+const endInterview = (uid, interview) => {
+    clearTimeout(interview.cleanup);
+    if (interviews.get(uid) === interview) interviews.delete(uid);
+};
+
+const isRateLimited = (error) => /\b429\b|rate limit/i.test(`${error.status} ${error.message}`);
+
+const getGreeting = ({ studentName, jobRole, resumeText, company, job }) => {
+    const resumeNote = resumeText ? "I've read your resume. " : '';
+    if (company) {
+        return `Hello ${studentName}, I'm your AI interviewer. Today we'll practise an interview in the style of ${company.name}, for the ${jobRole} role. ${resumeNote}To start, please introduce yourself.`;
+    }
+    if (job) {
+        return `Hello ${studentName}, I'm your AI interviewer. I've read the job description for the ${jobRole} role, and my questions will follow what it asks for. ${resumeNote}To start, please introduce yourself.`;
+    }
+    return `Hello ${studentName}, I'm your AI interviewer for the ${jobRole} position. I've reviewed your resume. Shall we begin with a brief introduction?`;
+};
+
+const initSocket = (io) => {
+    io.use(async (socket, next) => {
+        try {
+            socket.uid = await verifyUser(socket.handshake.auth.token);
+            next();
+        } catch (error) {
+            console.error('Login check failed:', error.message);
+            next(new Error('Please log in again to continue.'));
+        }
+    });
+
     io.on('connection', (socket) => {
-        console.log(`Client connected: ${socket.id}`);
+        const { uid } = socket;
+        const { interviewId } = socket.handshake.auth;
 
-        // Initialize session
-        socket.on('start_interview', async (data) => {
-            const { resumeText, jobRole, studentName } = data;
-            const company = getCompany(data.company);
-            console.log(`Starting interview for ${studentName} (${jobRole}${company ? `, ${company.name} style` : ''})`);
+        // Back after a lost connection: continue the same interview
+        let interview = interviews.get(uid);
+        if (interview && interviewId && interview.id === interviewId) {
+            clearTimeout(interview.cleanup);
+            interview.socket = socket;
+            if (interview.report) {
+                socket.emit('interview_report', interview.report);
+                endInterview(uid, interview);
+            } else {
+                const last = interview.history[interview.history.length - 1];
+                socket.emit('interview_resumed', { lastMessage: last.role === 'assistant' ? last.content : null });
+            }
+        } else {
+            interview = null;
+        }
 
-            sessions.set(socket.id, {
-                context: { resumeText, jobRole, studentName, company },
-                history: [],
-                startTime: Date.now()
-            });
+        socket.on('start_interview', (data) => {
+            if (interview) return; // Continued above
 
-            // Send initial greeting
-            const greeting = company
-                ? `Hello ${studentName}, I'm your AI interviewer. Today we'll practise an interview in the style of ${company.name}, for the ${jobRole} role. ${resumeText ? "I've read your resume. " : ''}To start, please introduce yourself.`
-                : `Hello ${studentName}, I'm your AI interviewer for the ${jobRole} position. I've reviewed your resume. Shall we begin with a brief introduction?`;
+            const minutes = DURATIONS.includes(data.duration) ? data.duration : DURATIONS[0];
+            const blocked = reserveInterview(uid, minutes);
+            if (blocked) return socket.emit('interview_blocked', { message: blocked });
 
-            // Add to history
-            const session = sessions.get(socket.id);
-            session.history.push({ role: 'assistant', content: greeting });
+            const previous = interviews.get(uid);
+            if (previous) endInterview(uid, previous);
 
-            socket.emit('ai_response', {
-                text: greeting,
-                audio: null // TODO: Add TTS generation here later
-            });
+            const context = {
+                studentName: String(data.studentName || 'Candidate').slice(0, 60),
+                jobRole: String(data.jobRole || '').slice(0, 80),
+                resumeText: String(data.resumeText || '').slice(0, 20000),
+                company: getCompany(data.company),
+                job: getJob(data.job)
+            };
+            const greeting = getGreeting(context);
+            interview = {
+                id: interviewId,
+                socket,
+                context,
+                history: [{ role: 'assistant', content: greeting }],
+                startTime: Date.now(),
+                maxAnswers: minutes * 2
+            };
+            interviews.set(uid, interview);
+            console.log(`Interview started (${minutes} min)`);
+            socket.emit('ai_response', { text: greeting });
         });
 
-        // Handle user speech (transcribed text)
+        // The user's answer, already turned into text
         socket.on('user_audio_text', async (data) => {
-            const { text } = data;
-            const session = sessions.get(socket.id);
+            const current = interview;
+            if (!current || current.isScoring) return;
 
-            if (!session) {
-                return socket.emit('error', { message: 'Session not found' });
+            current.history.push({ role: 'user', content: String(data.text || '').slice(0, MAX_ANSWER_LENGTH) });
+            if (current.history.filter(message => message.role === 'user').length > current.maxAnswers) {
+                return current.socket.emit('ai_response', { text: "That's all the questions for this session. Please press End Session to see your report." });
             }
 
-            console.log(`User (${socket.id}): ${text}`);
-
-            // Add user message to history
-            session.history.push({ role: 'user', content: text });
-
             try {
-                // Generate AI response
-                const aiResponse = await generateLiveResponse(session.history, session.context);
-
-                // Add AI response to history
-                session.history.push({ role: 'assistant', content: aiResponse });
-
-                socket.emit('ai_response', {
-                    text: aiResponse,
-                    audio: null
-                });
-
+                const text = await generateLiveResponse(current.history, current.context);
+                current.history.push({ role: 'assistant', content: text });
+                current.socket.emit('ai_response', { text });
             } catch (error) {
-                console.error('AI Generation Error:', error);
-                socket.emit('error', { message: 'Failed to generate response' });
+                console.error('Live Reply Error:', error.message);
+                current.socket.emit('ai_response', {
+                    text: isRateLimited(error)
+                        ? 'The free AI service is busy right now. Please wait a minute, then say that again.'
+                        : "I'm having trouble connecting. Please say that again."
+                });
             }
         });
 
-        // Handle screen sharing checks
-        socket.on('screen_frame', async (data) => {
-            const { imageBase64 } = data; // frame from canvas
-
-            try {
-                const analysis = await analyzeScreenContent(imageBase64);
-                socket.emit('screen_analysis', {
-                    feedback: analysis
-                });
-            } catch (error) {
-                console.error('Screen Analysis Error:', error);
-            }
-        });
-
-        // End interview and generate report
+        // End the interview and make the report
         socket.on('end_interview', async () => {
-            const session = sessions.get(socket.id);
-            if (!session || session.isScoring) return;
+            const current = interview;
+            if (!current || current.isScoring) return;
 
-            console.log(`Ending interview for ${socket.id}`);
-            session.isScoring = true;
-            const duration = Math.floor((Date.now() - session.startTime) / 1000);
-            const history = [...session.history];
-
+            current.isScoring = true;
+            const duration = Math.floor((Date.now() - current.startTime) / 1000);
+            const history = [...current.history];
             try {
-                const feedback = await scoreLiveInterview(history, session.context);
-                socket.emit('interview_report', { duration, messageCount: history.length, feedback, history });
-                sessions.delete(socket.id);
+                const feedback = await scoreLiveInterview(history, current.context);
+                current.report = { duration, messageCount: history.length, feedback, history };
+                // If the user lost connection meanwhile, they get the report when they are back
+                if (current.socket.connected) {
+                    current.socket.emit('interview_report', current.report);
+                    endInterview(uid, current);
+                }
             } catch (error) {
-                console.error('Interview Scoring Error:', error);
-                // Keep the session so the user can press End Session again
-                session.isScoring = false;
-                socket.emit('interview_report_error', {
-                    message: 'We could not score your interview. Please press End Session to try again.'
+                console.error('Interview Scoring Error:', error.message);
+                // Keep the interview so the user can press End Session again
+                current.isScoring = false;
+                current.socket.emit('interview_report_error', {
+                    message: isRateLimited(error)
+                        ? 'The free AI service is busy, so we could not score your interview yet. Please wait a minute and press End Session again.'
+                        : 'We could not score your interview. Please press End Session to try again.'
                 });
             }
         });
 
         socket.on('disconnect', () => {
-            console.log(`Client disconnected: ${socket.id}`);
-            sessions.delete(socket.id);
+            const current = interview;
+            if (!current || current.socket !== socket) return;
+            current.cleanup = setTimeout(() => endInterview(uid, current), RECONNECT_MS);
         });
     });
 };
+
+// Express middleware: speech endpoints work only during an interview. Use after requireUser
+const requireInterview = (req, res, next) => {
+    if (!interviews.has(req.uid)) {
+        return res.status(403).json({ success: false, message: 'Please start an interview first.' });
+    }
+    next();
+};
+
+module.exports = { initSocket, requireInterview };
