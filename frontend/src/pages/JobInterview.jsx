@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import axios from 'axios'
+import api from '../utils/api'
 import { StepTitle, ResumeStep, DurationStep, readResume, selectStyle } from '../components/InterviewSetup'
 
 const MIN_LENGTH = 100
@@ -17,7 +17,7 @@ const JobInterview = () => {
 
     const showError = (error) => {
         console.error('Job Interview Setup Error:', error)
-        alert(error.response?.data?.message || 'Failed to connect to backend. Please ensure the server is running on port 5005.')
+        alert(error.response?.data?.message || 'We could not reach the server. It may be waking up, so please try again in a minute.')
     }
 
     const handleAnalyze = async () => {
@@ -27,7 +27,7 @@ const JobInterview = () => {
         }
         setAnalyzing(true)
         try {
-            const { data } = await axios.post('http://localhost:5005/api/analyze-job', { jobDescription })
+            const { data } = await api.post('/analyze-job', { jobDescription })
             setJob(data.job)
         } catch (error) {
             showError(error)

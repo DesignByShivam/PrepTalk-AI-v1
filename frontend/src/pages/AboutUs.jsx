@@ -207,8 +207,8 @@ const AboutUs = () => {
                                 <div className="flex gap-4">
                                     <span className="material-symbols-outlined text-primary bg-primary/10 rounded-lg p-2 h-fit">hub</span>
                                     <div>
-                                        <h4 className="font-bold dark:text-white">Large Company Database</h4>
-                                        <p className="text-[#6c6388] dark:text-gray-400 text-sm">Questions curated from Top Fortune 500 interview archives.</p>
+                                        <h4 className="font-bold dark:text-white">Company-Style Practice</h4>
+                                        <p className="text-[#6c6388] dark:text-gray-400 text-sm">AI-written questions in the style of companies like Google, Flipkart, and TCS.</p>
                                     </div>
                                 </div>
                             </div>

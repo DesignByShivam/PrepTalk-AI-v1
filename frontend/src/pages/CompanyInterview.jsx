@@ -1,10 +1,9 @@
 import React, { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
-import axios from 'axios'
+import api from '../utils/api'
 import { JOB_DOMAINS } from '../utils/jobRoles'
 import { StepTitle, ResumeStep, DurationStep, readResume, selectStyle, optionStyle } from '../components/InterviewSetup'
 
-const API = 'http://localhost:5005/api'
 const OTHER = 'other'
 
 const CompanyInterview = () => {
@@ -25,7 +24,7 @@ const CompanyInterview = () => {
     const loadCompanies = async () => {
         setLoadError(false)
         try {
-            const { data } = await axios.get(`${API}/companies`)
+            const { data } = await api.get('/companies')
             setTiers(data.tiers)
             setCompanies(data.companies)
         } catch (error) {
@@ -64,7 +63,7 @@ const CompanyInterview = () => {
             })
         } catch (error) {
             console.error('Company Interview Setup Error:', error)
-            alert(error.response?.data?.message || 'Failed to connect to backend. Please ensure the server is running on port 5005.')
+            alert(error.response?.data?.message || 'We could not reach the server. It may be waking up, so please try again in a minute.')
         } finally {
             setLoading(false)
         }
@@ -84,7 +83,7 @@ const CompanyInterview = () => {
                             <StepTitle icon="apartment">Step 1: Select Company</StepTitle>
                             {loadError && (
                                 <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-sm font-medium">
-                                    We could not load the companies. Please make sure the backend is running.
+                                    We could not load the companies. The server may be waking up, so please try again in a minute.
                                     <button onClick={loadCompanies} className="font-bold underline">Try again</button>
                                 </div>
                             )}

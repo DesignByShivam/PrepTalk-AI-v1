@@ -1,8 +1,21 @@
 import React, { useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { useGoogleLogin } from '@react-oauth/google';
-import axios from 'axios';
 import db from '../utils/db'
+
+const WRONG_LOGIN = 'Wrong email or password. If you signed up with Google, please use the Google button.';
+const ERROR_MESSAGES = {
+    'auth/email-already-in-use': 'This email is already registered. Please Log In instead.',
+    'auth/invalid-credential': WRONG_LOGIN,
+    'auth/wrong-password': WRONG_LOGIN,
+    'auth/user-not-found': WRONG_LOGIN,
+    'auth/user-disabled': 'This account has been turned off.',
+    'auth/too-many-requests': 'Too many tries. Please wait a few minutes and try again.',
+    'auth/network-request-failed': 'We could not connect. Please check your internet.',
+    'auth/popup-blocked': 'Your browser blocked the Google window. Please allow pop-ups for this site.',
+    'auth/unauthorized-domain': 'Google login is not turned on for this website address yet.'
+};
+// The user closed the Google window
+const IGNORED_ERRORS = ['auth/popup-closed-by-user', 'auth/cancelled-popup-request'];
 
 const Login = () => {
     const location = useLocation();
@@ -14,46 +27,9 @@ const Login = () => {
     const [emailError, setEmailError] = useState('');
     const [passwordError, setPasswordError] = useState('');
     const [generalError, setGeneralError] = useState('');
-
-    const login = useGoogleLogin({
-        onSuccess: async (tokenResponse) => {
-            try {
-                const userInfo = await axios.get(
-                    'https://www.googleapis.com/oauth2/v3/userinfo',
-                    { headers: { Authorization: `Bearer ${tokenResponse.access_token}` } },
-                );
-
-                // Create or return existing user based on Google email
-                // We'll use a dummy password for Google users since we don't need it
-                const googleUser = {
-                    email: userInfo.data.email,
-                    password: 'GOOGLE_AUTH_USER', // Placeholder
-                    name: userInfo.data.name,
-                    picture: userInfo.data.picture
-                };
-
-                // 3. Use the simplified Google Login helper
-                const result = db.loginWithGoogle(googleUser);
-
-                if (result.success) {
-                    console.log('Google Login Success:', result.user);
-                    // Dispatch auth change event
-                    window.dispatchEvent(new Event('auth-change'));
-                    navigate('/'); // Use navigate instead of window.location for smoother transition
-                } else {
-                    setGeneralError(result.message || 'Failed to authenticate with Google.');
-                }
-
-            } catch (error) {
-                console.error('Google Login Error:', error);
-                setGeneralError('Google login failed. Please try again.');
-            }
-        },
-        onError: errorResponse => {
-            console.error(errorResponse);
-            setGeneralError('Google login failed.');
-        },
-    });
+    const [notice, setNotice] = useState('');
+    const [isBusy, setIsBusy] = useState(false);
+    const [isVerifyStep, setIsVerifyStep] = useState(false);
 
     const validateEmail = (email) => {
         const re = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -66,194 +42,103 @@ const Login = () => {
         return re.test(password);
     };
 
+    // Runs a login step and shows a clear message if it fails
+    const run = async (step) => {
+        setGeneralError('');
+        setNotice('');
+        setIsBusy(true);
+        try {
+            await step();
+        } catch (error) {
+            console.error('Login Error:', error);
+            if (!IGNORED_ERRORS.includes(error.code)) setGeneralError(ERROR_MESSAGES[error.code] || 'Something went wrong. Please try again.');
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
     const handleSubmit = (e) => {
         e.preventDefault();
+        setEmailError(validateEmail(email) ? '' : 'Please enter a valid email address.');
+        // Only new passwords must follow the rules. Firebase checks existing ones
+        const isPasswordValid = isSignup ? validatePassword(password) : password.length > 0;
+        const passwordMessage = isSignup
+            ? 'Password must be at least 8 characters, include an uppercase letter, a number, and a special character.'
+            : 'Please enter your password.';
+        setPasswordError(isPasswordValid ? '' : passwordMessage);
+        if (!validateEmail(email) || !isPasswordValid) return;
+
+        run(async () => {
+            if (isSignup) {
+                await db.signUp(email, password);
+                setIsVerifyStep(true);
+            } else if (await db.logIn(email, password)) {
+                navigate('/interview');
+            } else {
+                setIsVerifyStep(true);
+            }
+        });
+    };
+
+    const handleGoogle = () => run(async () => {
+        await db.logInWithGoogle();
+        navigate('/interview');
+    });
+
+    const handleForgotPassword = () => {
+        if (!validateEmail(email)) return setEmailError('Please type your email first, then click Forgot Password.');
         setEmailError('');
-        setPasswordError('');
-        setGeneralError('');
-
-        let isValid = true;
-
-        if (!validateEmail(email)) {
-            setEmailError('Please enter a valid email address.');
-            isValid = false;
-        }
-
-        if (!validatePassword(password)) {
-            setPasswordError('Password must be at least 8 characters, include an uppercase letter, a number, and a special character.');
-            isValid = false;
-        }
-
-        if (!isValid) return;
-
-        // Use DB Service
-        if (isSignup) {
-            // Register
-            const result = db.createUser({ email, password });
-            if (result.success) {
-                // Auto-login after signup to streamline flow
-                db.setCurrentUser(result.user);
-                alert('Account created successfully!');
-
-                // Redirect to onboarding or home
-                window.location.href = '/onboarding';
-            } else {
-                setGeneralError(result.message);
-            }
-        } else {
-            // Login
-            const result = db.authenticateUser(email, password);
-            if (result.success) {
-                // Redirect to home
-                window.location.href = '/';
-            } else {
-                setGeneralError(result.message);
-            }
-        }
+        run(async () => {
+            await db.resetPassword(email);
+            setNotice('If this email has an account, we have sent a link to reset the password. Please check your spam folder too.');
+        });
     };
 
-    // --- OTP Logic ---
-    const [isOtpStep, setIsOtpStep] = useState(false);
-    const [otpCode, setOtpCode] = useState(['', '', '', '', '', '']); // 6 digits
-    const [otpError, setOtpError] = useState('');
-    const [isSendingOtp, setIsSendingOtp] = useState(false);
+    const handleVerified = () => run(async () => {
+        if (await db.checkEmailVerified()) navigate('/interview');
+        else setGeneralError('Your email is not verified yet. Please open the link in the email first.');
+    });
 
-    const handleInitialSignupParams = async (e) => {
-        e.preventDefault();
-        setEmailError('');
-        setPasswordError('');
-        setGeneralError('');
+    const handleResend = () => run(async () => {
+        await db.resendVerification();
+        setNotice('We sent the email again.');
+    });
 
-        // 1. Validate Input
-        let isValid = true;
-        if (!validateEmail(email)) { setEmailError('Please enter a valid email.'); isValid = false; }
-        if (!validatePassword(password)) { setPasswordError('Password does not meet complexity requirements.'); isValid = false; }
-        if (!isValid) return;
-
-        // 2. Check if user already exists (Client Side Check)
-        const users = db.getUsers();
-        if (users.find(u => u.email === email)) {
-            setGeneralError('This email is already registered. Please Log In.');
-            return;
-        }
-
-        // 3. Send OTP
-        setIsSendingOtp(true);
-        try {
-            // Use port 5005
-            const response = await axios.post('http://localhost:5005/api/auth/send-otp', { email });
-            if (response.data.success) {
-                setIsOtpStep(true);
-            } else {
-                setGeneralError(response.data.message || "Failed to send OTP.");
-            }
-        } catch (err) {
-            console.error(err);
-            // Auto-fallback to Mock Mode if email fails (for user demo)
-            const mockOtp = "123456";
-            alert(`NOTICE: Email sending failed (Check Backend Console or Credentials).\n\nUsing Mock Mode for Demo.\nYOUR OTP CODE IS: ${mockOtp}`);
-            setIsOtpStep(true);
-        } finally {
-            setIsSendingOtp(false);
-        }
-    };
-
-    const handleOtpChange = (element, index) => {
-        if (isNaN(element.value)) return;
-        const newOtp = [...otpCode];
-        newOtp[index] = element.value;
-        setOtpCode(newOtp);
-
-        // Auto-focus next input
-        if (element.nextSibling && element.value) {
-            element.nextSibling.focus();
-        }
-    };
-
-    const handleVerifyOtp = async () => {
-        const code = otpCode.join('');
-        if (code.length !== 6) {
-            setOtpError("Please enter the full 6-digit code.");
-            return;
-        }
-
-        try {
-            const response = await axios.post('http://localhost:5005/api/auth/verify-otp', { email, otp: code });
-
-            if (response.data.success) {
-                // 4. Create User (Success)
-                const result = db.createUser({ email, password });
-                if (result.success) {
-                    db.setCurrentUser(result.user);
-                    window.location.href = '/onboarding'; // Go to onboarding after verification
-                } else {
-                    setGeneralError(result.message);
-                    setIsOtpStep(false); // Go back if creation failed unexpectedly
-                }
-            } else {
-                setOtpError(response.data.message || "Invalid Code");
-            }
-        } catch (err) {
-            console.error(err);
-            // Fallback: If backend verify fails (e.g. if code wasn't stored because send failed), allow mock
-            if (code === "123456") {
-                const result = db.createUser({ email, password });
-                db.setCurrentUser(result.user);
-                window.location.href = '/onboarding';
-            } else {
-                setOtpError("Verification failed. Please try again.");
-            }
-        }
-    };
-
-    // Decide which submit handler to use
-    const onFormSubmit = isSignup ? handleInitialSignupParams : handleSubmit;
+    const handleChangeEmail = () => run(async () => {
+        await db.logOut();
+        setIsVerifyStep(false);
+    });
 
     return (
         <div className="flex h-screen w-full bg-[#f8f9fb] dark:bg-background-dark font-display relative overflow-hidden">
-            {/* OTP Modal Overlay */}
-            {isOtpStep && (
-                <div className="absolute inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="bg-white dark:bg-[#1c1829] p-8 rounded-3xl shadow-2xl max-w-md w-full border border-[#dedce5] dark:border-white/10 animate-fade-in-up">
+            {/* Email verification */}
+            {isVerifyStep && (
+                <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+                    <div role="dialog" aria-label="Verify your email" className="bg-white dark:bg-[#1c1829] p-8 rounded-3xl shadow-2xl max-w-md w-full border border-[#dedce5] dark:border-white/10 animate-fade-in-up">
                         <div className="text-center mb-6">
                             <div className="w-16 h-16 bg-primary/10 rounded-full flex items-center justify-center mx-auto mb-4 text-primary">
                                 <span className="material-symbols-outlined !text-3xl">mail_lock</span>
                             </div>
                             <h3 className="text-2xl font-bold text-[#131118] dark:text-white">Verify Your Email</h3>
                             <p className="text-[#6c6388] dark:text-white/60 mt-2">
-                                We sent a 6-digit code to <span className="font-bold text-[#131118] dark:text-white">{email}</span>
+                                We sent a link to <span className="font-bold text-[#131118] dark:text-white">{email}</span>. Open it, then come back here. If you can't find the email, check your spam folder.
                             </p>
                         </div>
 
-                        <div className="flex justify-center gap-2 mb-6">
-                            {otpCode.map((data, index) => (
-                                <input
-                                    key={index}
-                                    type="text"
-                                    maxLength="1"
-                                    className="w-12 h-14 border border-[#dedce5] dark:border-white/10 rounded-xl text-center text-2xl font-bold bg-white dark:bg-white/5 text-[#131118] dark:text-white focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all outline-none"
-                                    value={data}
-                                    onChange={e => handleOtpChange(e.target, index)}
-                                    onFocus={e => e.target.select()}
-                                />
-                            ))}
+                        {generalError && <p className="text-red-500 text-sm text-center mb-4 font-medium">{generalError}</p>}
+                        {notice && <p className="text-green-600 text-sm text-center mb-4 font-medium">{notice}</p>}
+
+                        <button
+                            onClick={handleVerified}
+                            disabled={isBusy}
+                            className="w-full py-4 rounded-xl bg-primary text-white font-bold text-lg shadow-lg hover:bg-primary/90 transition-all active:scale-95 disabled:opacity-70"
+                        >
+                            I've Verified My Email
+                        </button>
+                        <div className="flex justify-between mt-3">
+                            <button onClick={handleResend} disabled={isBusy} className="py-2 text-primary text-sm font-semibold hover:underline">Send Again</button>
+                            <button onClick={handleChangeEmail} disabled={isBusy} className="py-2 text-[#6c6388] dark:text-white/40 text-sm font-semibold hover:text-[#131118] dark:hover:text-white transition-colors">Change Email</button>
                         </div>
-
-                        {otpError && <p className="text-red-500 text-sm text-center mb-4 font-medium">{otpError}</p>}
-
-                        <button
-                            onClick={handleVerifyOtp}
-                            className="w-full py-4 rounded-xl bg-primary text-white font-bold text-lg shadow-lg hover:bg-primary/90 transition-all active:scale-95"
-                        >
-                            Verify & Create Account
-                        </button>
-
-                        <button
-                            onClick={() => setIsOtpStep(false)}
-                            className="w-full mt-3 py-2 text-[#6c6388] dark:text-white/40 text-sm font-semibold hover:text-[#131118] dark:hover:text-white transition-colors"
-                        >
-                            Cancel / Change Email
-                        </button>
                     </div>
                 </div>
             )}
@@ -273,15 +158,18 @@ const Login = () => {
                     </p>
                 </div>
 
-                {generalError && (
+                {generalError && !isVerifyStep && (
                     <div className="mb-6 p-4 rounded-xl bg-red-50 text-red-600 dark:bg-red-500/10 dark:text-red-400 border border-red-100 dark:border-red-500/20 text-sm font-bold flex items-center gap-2">
                         <span className="material-symbols-outlined !text-xl">error</span>
                         {generalError}
                     </div>
                 )}
 
-                <form onSubmit={onFormSubmit} className="flex flex-col gap-5">
-                    {/* Inputs... (Existing code logic mostly remains, just replaced wrapper) */}
+                {notice && !isVerifyStep && (
+                    <div className="mb-6 p-4 rounded-xl bg-green-50 text-green-700 dark:bg-green-500/10 dark:text-green-400 border border-green-100 dark:border-green-500/20 text-sm font-bold">{notice}</div>
+                )}
+
+                <form onSubmit={handleSubmit} className="flex flex-col gap-5">
                     <div>
                         <label className="block text-xs font-bold uppercase tracking-wider text-[#6c6388] dark:text-gray-400 mb-2">Email Address</label>
                         <div className="relative group">
@@ -314,17 +202,17 @@ const Login = () => {
 
                     {!isSignup && (
                         <div className="flex justify-end">
-                            <Link to="/forgot-password" className="text-sm font-bold text-primary hover:underline">Forgot Password?</Link>
+                            <button type="button" onClick={handleForgotPassword} className="text-sm font-bold text-primary hover:underline">Forgot Password?</button>
                         </div>
                     )}
 
                     <button
                         type="submit"
-                        disabled={isSendingOtp}
-                        className={`mt-2 w-full bg-[#131118] dark:bg-white text-white dark:text-[#131118] font-bold py-4 rounded-xl shadow-xl hover:shadow-2xl hover:-translate-y-1 transition-all flex items-center justify-center gap-2 ${isSendingOtp ? 'opacity-70 cursor-wait' : ''}`}
+                        disabled={isBusy}
+                        className={`mt-2 w-full bg-[#131118] dark:bg-white text-white dark:text-[#131118] font-bold py-4 rounded-xl shadow-xl hover:shadow-2xl hover:-translate-y-1 transition-all flex items-center justify-center gap-2 ${isBusy ? 'opacity-70 cursor-wait' : ''}`}
                     >
-                        {isSendingOtp ? 'Sending Code...' : (isSignup ? 'Sign Up' : 'Log In')}
-                        {!isSendingOtp && <span className="material-symbols-outlined">arrow_forward</span>}
+                        {isBusy ? 'Please wait...' : (isSignup ? 'Sign Up' : 'Log In')}
+                        {!isBusy && <span className="material-symbols-outlined">arrow_forward</span>}
                     </button>
                 </form>
 
@@ -335,7 +223,8 @@ const Login = () => {
                 </div>
 
                 <button
-                    onClick={() => login()}
+                    onClick={handleGoogle}
+                    disabled={isBusy}
                     className="w-full bg-white dark:bg-white/5 border border-[#e1e0e6] dark:border-white/10 text-[#131118] dark:text-white font-bold py-4 rounded-xl hover:bg-gray-50 dark:hover:bg-white/10 transition-all flex items-center justify-center gap-3"
                 >
                     <img src="https://www.svgrepo.com/show/475656/google-color.svg" className="w-6 h-6" alt="Google" />
@@ -361,18 +250,8 @@ const Login = () => {
                 <div className="relative z-10 max-w-lg text-center text-white">
                     <h2 className="text-5xl font-black mb-6 leading-tight">Master Your Next Interview.</h2>
                     <p className="text-xl text-white/90 font-medium leading-relaxed mb-8">
-                        Join thousands of candidates who are crushing their interviews with real-time AI feedback and personalized roadmaps.
+                        Practice real interviews by voice and video, and get AI feedback after every session.
                     </p>
-                    <div className="flex justify-center gap-3">
-                        <div className="flex -space-x-3">
-                            <div className="w-10 h-10 rounded-full border-2 border-white bg-gray-300"></div>
-                            <div className="w-10 h-10 rounded-full border-2 border-white bg-gray-400"></div>
-                            <div className="w-10 h-10 rounded-full border-2 border-white bg-gray-500"></div>
-                        </div>
-                        <span className="flex items-center font-bold text-sm bg-white/20 backdrop-blur-md px-3 py-1 rounded-full">
-                            <span className="material-symbols-outlined !text-base mr-1">star</span> 4.9/5 Rating
-                        </span>
-                    </div>
                 </div>
             </div>
         </div>

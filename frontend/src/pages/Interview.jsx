@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import axios from 'axios'
+import api from '../utils/api'
 import db from '../utils/db'
 
 const Interview = () => {
@@ -217,7 +217,7 @@ const InterviewRoom = ({ analysis, questions, role }) => {
             }
 
             try {
-                const response = await axios.post('http://localhost:5005/api/analyze-interview', {
+                const response = await api.post('/analyze-interview', {
                     interviewData: finalAnswers
                 })
 
@@ -232,7 +232,7 @@ const InterviewRoom = ({ analysis, questions, role }) => {
                         answers: finalAnswers,
                         duration: questions.length * 2, // Estimate or pass real duration
                         type: role ? "Role Specific" : "General"
-                    });
+                    }).catch(error => console.error("Save Interview Error:", error));
 
                     setFeedbackData(feedback)
                     setIsSubmitted(true)

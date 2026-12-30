@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import axios from 'axios'
+import api from '../utils/api'
 import { JOB_DOMAINS } from '../utils/jobRoles'
 
 const MockInterview = () => {
@@ -47,7 +47,7 @@ const MockInterview = () => {
             formData.append('role', `${role} (${domain})`)
             formData.append('duration', duration)
 
-            const response = await axios.post('http://localhost:5005/api/upload', formData, {
+            const response = await api.post('/upload', formData, {
                 headers: { 'Content-Type': 'multipart/form-data' }
             })
 
@@ -61,7 +61,7 @@ const MockInterview = () => {
             }
         } catch (error) {
             console.error('Interview Setup Error:', error)
-            alert(error.response?.data?.message || 'Failed to connect to backend. Please ensure the server is running on port 5005.')
+            alert(error.response?.data?.message || 'We could not reach the server. It may be waking up, so please try again in a minute.')
         } finally {
             setLoading(false)
         }

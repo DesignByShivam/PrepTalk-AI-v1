@@ -1,5 +1,5 @@
 import React from 'react'
-import axios from 'axios'
+import api from '../utils/api'
 
 // Pieces shared by the setup pages of the company and job-specific interviews
 
@@ -21,7 +21,7 @@ export const readResume = async (file) => {
     if (!file) return ''
     const formData = new FormData()
     formData.append('resume', file)
-    const { data } = await axios.post('http://localhost:5005/api/read-resume', formData)
+    const { data } = await api.post('/read-resume', formData)
     return data.resumeText
 }
 

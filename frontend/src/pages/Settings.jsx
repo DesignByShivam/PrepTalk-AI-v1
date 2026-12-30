@@ -49,7 +49,7 @@ const Settings = () => {
                 img.src = event.target.result;
                 img.onload = () => {
                     const canvas = document.createElement('canvas');
-                    const MAX_WIDTH = 300; // Small enough for localstorage
+                    const MAX_WIDTH = 300; // Small enough for a Firestore document
                     const scaleSize = MAX_WIDTH / img.width;
                     canvas.width = MAX_WIDTH;
                     canvas.height = img.height * scaleSize;
@@ -78,21 +78,16 @@ const Settings = () => {
         }
     }
 
-    const handleSaveProfile = () => {
+    const handleSaveProfile = async () => {
         if (!user) return
 
-        const updated = db.updateUser({
-            name: formData.name,
-            email: formData.email,
-            photo: formData.photo // Explicitly saving photo now
-        })
-
-        if (updated) {
-            setUser(updated)
+        try {
+            setUser(await db.updateUser({ name: formData.name.trim() || user.name, photo: formData.photo }))
             setIsEditing(false)
             showNotification("Profile details saved successfully.")
-        } else {
-            showNotification("Failed to save. Image might be too large.")
+        } catch (error) {
+            console.error('Save Profile Error:', error)
+            showNotification("Failed to save. Please try again.")
         }
     }
 
@@ -143,8 +138,7 @@ const Settings = () => {
                     <input
                         type="email"
                         value={formData.email}
-                        onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                        disabled={!isEditing}
+                        disabled
                         className="w-full px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed transition-all"
                     />
                 </div>
