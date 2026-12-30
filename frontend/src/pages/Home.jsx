@@ -26,14 +26,6 @@ const Home = () => {
                                     How it Works
                                 </button>
                             </div>
-                            <div className="flex items-center gap-4 pt-4">
-                                <div className="flex -space-x-3">
-                                    <div className="w-10 h-10 rounded-full border-2 border-white bg-gray-200" data-alt="Student profile avatar headshot"></div>
-                                    <div className="w-10 h-10 rounded-full border-2 border-white bg-gray-300" data-alt="Professional user avatar headshot"></div>
-                                    <div className="w-10 h-10 rounded-full border-2 border-white bg-gray-400" data-alt="Developer profile avatar headshot"></div>
-                                </div>
-                                <p className="text-sm text-[#636688] dark:text-gray-400 font-medium">Joined by 2,000+ early career pros this week</p>
-                            </div>
                         </div>
                         <div className="relative">
                             <div className="w-full aspect-[4/3] rounded-2xl bg-gradient-to-br from-primary/10 to-transparent p-6 border border-primary/5">
@@ -96,7 +88,7 @@ const Home = () => {
                             </div>
                             <div className="flex flex-col gap-2">
                                 <h3 className="text-[#111218] dark:text-white text-lg font-bold">General Practice</h3>
-                                <p className="text-[#636688] dark:text-gray-400 text-sm leading-relaxed">Master behavioral questions, body language, and essential soft skills.</p>
+                                <p className="text-[#636688] dark:text-gray-400 text-sm leading-relaxed">Practice behavioral questions and speaking your answers out loud.</p>
                             </div>
                         </div>
                         {/* Feature 2 */}
@@ -106,7 +98,7 @@ const Home = () => {
                             </div>
                             <div className="flex flex-col gap-2">
                                 <h3 className="text-[#111218] dark:text-white text-lg font-bold">Company-Wise</h3>
-                                <p className="text-[#636688] dark:text-gray-400 text-sm leading-relaxed">Prepare for specific questions from top tech giants and finance firms.</p>
+                                <p className="text-[#636688] dark:text-gray-400 text-sm leading-relaxed">AI-written practice questions in the style of the company you choose.</p>
                             </div>
                         </div>
                         {/* Feature 3 */}
@@ -116,7 +108,7 @@ const Home = () => {
                             </div>
                             <div className="flex flex-col gap-2">
                                 <h3 className="text-[#111218] dark:text-white text-lg font-bold">Job-Specific</h3>
-                                <p className="text-[#636688] dark:text-gray-400 text-sm leading-relaxed">Targeted technical questions based on your specific role and industry.</p>
+                                <p className="text-[#636688] dark:text-gray-400 text-sm leading-relaxed">Paste a job description and practice the skills it asks for.</p>
                             </div>
                         </div>
                         {/* Feature 4 */}
@@ -126,7 +118,7 @@ const Home = () => {
                             </div>
                             <div className="flex flex-col gap-2">
                                 <h3 className="text-[#111218] dark:text-white text-lg font-bold">AI Feedback</h3>
-                                <p className="text-[#636688] dark:text-gray-400 text-sm leading-relaxed">Instant, detailed analytics on your tone, pace, and content quality.</p>
+                                <p className="text-[#636688] dark:text-gray-400 text-sm leading-relaxed">A detailed report on your answers, with scores and tips to improve.</p>
                             </div>
                         </div>
                     </div>

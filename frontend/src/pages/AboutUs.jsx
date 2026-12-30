@@ -100,7 +100,7 @@ const AboutUs = () => {
                                 </div>
                                 <div className="flex flex-col gap-2">
                                     <h3 className="text-[#131118] dark:text-white text-base font-bold leading-tight">Company-Wise</h3>
-                                    <p className="text-[#6c6388] dark:text-gray-400 text-sm font-normal leading-normal">Practice with questions tailored to specific corporate cultures and hiring patterns.</p>
+                                    <p className="text-[#6c6388] dark:text-gray-400 text-sm font-normal leading-normal">AI-written practice questions in the style of the company you choose.</p>
                                 </div>
                             </div>
                             <div className="group flex flex-1 gap-4 rounded-xl border border-[#dedce5] dark:border-white/10 bg-white dark:bg-background-dark p-6 flex-col hover:border-primary transition-all hover:shadow-md">
@@ -118,7 +118,7 @@ const AboutUs = () => {
                                 </div>
                                 <div className="flex flex-col gap-2">
                                     <h3 className="text-[#131118] dark:text-white text-base font-bold leading-tight">Resume Analyzer</h3>
-                                    <p className="text-[#6c6388] dark:text-gray-400 text-sm font-normal leading-normal">Instant ATS compatibility check and formatting feedback to get you noticed.</p>
+                                    <p className="text-[#6c6388] dark:text-gray-400 text-sm font-normal leading-normal">See how well your resume fits a role, with strengths and fixes.</p>
                                 </div>
                             </div>
                         </div>
@@ -194,7 +194,7 @@ const AboutUs = () => {
                                     <span className="material-symbols-outlined text-primary bg-primary/10 rounded-lg p-2 h-fit">verified_user</span>
                                     <div>
                                         <h4 class="font-bold dark:text-white">Video-Based Realism</h4>
-                                        <p className="text-[#6c6388] dark:text-gray-400 text-sm">We don't just use text. Our AI analyzes your facial cues and voice modulation.</p>
+                                        <p className="text-[#6c6388] dark:text-gray-400 text-sm">Speak your answers out loud to an AI interviewer, like a real video call.</p>
                                     </div>
                                 </div>
                                 <div className="flex gap-4">
