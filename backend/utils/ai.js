@@ -205,13 +205,15 @@ async function reviewResume(resumeText, { role, jobDescription }) {
 /**
  * Analyzes the user's interview answers specifically
  * @param {Array} interviewData - Array of { question, userAnswer }
+ * @param {Object|null} company - Set for a company-based interview, see utils/companies.js
  * @returns {Promise<Object>} Structured feedback
  */
-async function analyzeInterview(interviewData) {
+async function analyzeInterview(interviewData, company) {
     try {
         const prompt = `
             You are an expert Senior Interviewer and Career Coach.
             Evaluate the following mock interview responses.
+            ${company ? `It was a practice interview in the style of ${company.name} (${company.tier.label}). Score against this difficulty: ${company.tier.difficulty}. It valued: ${company.focus} In "overall_summary", say how ready the candidate is for this level. Never predict whether ${company.name} would hire them.` : ''}
 
             This was a spoken interview on a voice and video call. The answers are speech-to-text, so:
             - Ignore spelling, punctuation, repeated words and likely mis-heard names. Judge what the candidate meant.
@@ -281,10 +283,11 @@ async function analyzeInterview(interviewData) {
 /**
  * Scores a live interview from its real transcript
  * @param {Array} history - Chat history [{ role, content }]
+ * @param {Object|null} company - Set for a company-based interview, see utils/companies.js
  * @returns {Promise<Object|null>} Feedback, or null if the user never answered
  * @throws If the AI could not produce a usable score
  */
-async function scoreLiveInterview(history) {
+async function scoreLiveInterview(history, company) {
     // Pair each question with everything the user said before the next question
     const answers = [];
     let question = null;
@@ -300,7 +303,7 @@ async function scoreLiveInterview(history) {
     }
     if (answers.length === 0) return null;
 
-    const feedback = await analyzeInterview(answers);
+    const feedback = await analyzeInterview(answers, company);
     const score = Number(feedback.overall_score);
     if (feedback.error || feedback.overall_score == null || !Number.isFinite(score)) {
         throw new Error(feedback.details || feedback.error || 'AI response had no overall score');
@@ -319,10 +322,23 @@ async function scoreLiveInterview(history) {
     };
 }
 
+// Prompt section for a company-based interview, or nothing for a general one
+function describeCompany(company) {
+    if (!company) return '';
+    return `
+            This is a practice interview in the general style of ${company.name} (${company.tier.label}, difficulty: ${company.tier.difficulty}).
+            - Level and style: ${company.tier.style}
+            - Focus: ${company.focus}
+            - Every question must also fit the candidate's role. Don't ask people in design, marketing or other non-coding roles to write code.
+            - Where it fits, set questions in ${company.name}'s kind of business.
+            - This is a simulation. Never say you work for ${company.name} or that these are its real interview questions, and don't state facts about the company that you are unsure of.
+    `.trim();
+}
+
 /**
  * Generates a real-time conversational response for the live interview
  * @param {Array} history - Chat history [{ role, content }]
- * @param {Object} context - { resumeText, jobRole, studentName }
+ * @param {Object} context - { resumeText, jobRole, studentName, company }
  * @returns {Promise<string>}
  */
 async function generateLiveResponse(history, context) {
@@ -331,8 +347,10 @@ async function generateLiveResponse(history, context) {
             You are "PrepTalk Agent", an experienced and friendly interviewer on a live voice and video call.
             You are interviewing ${context.studentName} for the role of ${context.jobRole}.
 
+            ${describeCompany(context.company)}
+
             Context from Resume:
-            ${context.resumeText.slice(0, 2000)}... (truncated for context)
+            ${context.resumeText ? `${context.resumeText.slice(0, 2000)}... (truncated for context)` : 'No resume was given. Never claim to have read one. Ask about their background instead.'}
 
             How the call works:
             - The candidate speaks, and their speech reaches you as text. You can hear them. Your reply is spoken aloud to them.

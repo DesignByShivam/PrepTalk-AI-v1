@@ -8,7 +8,7 @@ import db from '../utils/db';
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
 // Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
-const APP_VERSION = '1.7';
+const APP_VERSION = '1.8';
 
 // People pause to think, so silence alone doesn't end an answer:
 const LISTENING_HINT_MS = 2500; // show "I'm listening"
@@ -22,7 +22,8 @@ const MAX_CAPTION_ERRORS = 3;
 const LiveInterview = () => {
     const location = useLocation();
     const navigate = useNavigate();
-    const { jobRole, resumeText, duration } = location.state || {};
+    const { jobRole, resumeText, duration, company } = location.state || {};
+    const interviewTitle = company ? `${jobRole} (${company.name} style)` : jobRole;
 
     const [socket, setSocket] = useState(null);
     const [isConnected, setIsConnected] = useState(false);
@@ -92,6 +93,7 @@ const LiveInterview = () => {
     // 1. Ask for camera and mic as soon as the lobby opens.
     // Browsers hide device ids until permission is given, so ask first and list devices after.
     useEffect(() => {
+        window.scrollTo(0, 0); // The setup page may have been scrolled down
         // Deferred so React StrictMode's double mount asks only once
         const startTimer = setTimeout(() => startMediaPreview(), 0);
 
@@ -224,11 +226,14 @@ const LiveInterview = () => {
 
         const dataArray = new Uint8Array(analyser.frequencyBinCount);
 
+        let noiseLevel = 0; // Steady background sound: drops at once, rises slowly
         const updateLevel = () => {
             if (!analyserRef.current) return;
             analyserRef.current.getByteFrequencyData(dataArray);
             const average = dataArray.reduce((acc, val) => acc + val, 0) / dataArray.length;
-            setAudioLevel(average); // 0-255
+            // Show only what rises above steady hiss, so a full bar means a real voice
+            noiseLevel = Math.min(average, noiseLevel + 0.1);
+            setAudioLevel(average - noiseLevel); // 0-255
 
             // Check for "Volume High but No Transcript" (Device Mismatch)
             if (average > 20 && !currentTranscript && aiState === 'listening') {
@@ -465,7 +470,8 @@ const LiveInterview = () => {
             newSocket.emit('start_interview', {
                 studentName: currentUser.name || "Candidate",
                 jobRole: jobRole,
-                resumeText: resumeText || "No resume provided."
+                resumeText,
+                company
             });
         });
 
@@ -505,15 +511,15 @@ const LiveInterview = () => {
             const feedbackData = report.feedback;
 
             db.saveInterview({
-                role: jobRole || "Live Interview",
+                role: interviewTitle || "Live Interview",
                 feedback: feedbackData,
                 questions: report.history.filter(m => m.role === 'assistant').map(m => ({ question: m.content })),
                 answers: report.history.filter(m => m.role === 'user').map(m => ({ userAnswer: m.content })),
                 duration: report.duration,
-                type: "Live Video"
+                type: company ? "Company-Based" : "Live Video"
             });
 
-            navigate('/interview', { state: { feedback: feedbackData, role: jobRole || "Live Interview" } });
+            navigate('/interview', { state: { feedback: feedbackData, role: interviewTitle || "Live Interview" } });
         });
     };
 
@@ -914,6 +920,17 @@ const LiveInterview = () => {
                                     <p className="text-xs text-gray-500">{jobRole}</p>
                                 </div>
                             </div>
+                            {company && (
+                                <div className="flex items-center gap-4 p-4 bg-white rounded-2xl border border-gray-100 shadow-sm">
+                                    <div className="w-10 h-10 rounded-full bg-green-50 flex items-center justify-center text-green-600">
+                                        <span className="material-symbols-outlined">apartment</span>
+                                    </div>
+                                    <div>
+                                        <p className="font-bold text-sm text-gray-900">Interview Style</p>
+                                        <p className="text-xs text-gray-500">{company.name}, {company.difficulty.toLowerCase()} level</p>
+                                    </div>
+                                </div>
+                            )}
                         </div>
 
                         <button
@@ -943,7 +960,7 @@ const LiveInterview = () => {
                 <div className="flex items-center gap-3">
                     <div className="w-3 h-3 rounded-full bg-red-500 animate-pulse shadow-[0_0_10px_rgba(239,68,68,0.5)]"></div>
                     <span className="font-bold tracking-wide text-sm md:text-base text-gray-900">LIVE SESSION</span>
-                    <span className="text-[10px] uppercase bg-gray-100 border border-gray-200 text-gray-600 px-2 py-1 rounded ml-2 font-bold">{jobRole}</span>
+                    <span className="text-[10px] uppercase bg-gray-100 border border-gray-200 text-gray-600 px-2 py-1 rounded ml-2 font-bold">{interviewTitle}</span>
                 </div>
                 <div className="font-mono text-xl font-bold text-primary bg-blue-50 px-4 py-1 rounded-lg border border-blue-100 shadow-inner">
                     {formatTime(timeLeft)}

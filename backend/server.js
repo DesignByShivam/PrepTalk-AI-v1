@@ -19,6 +19,7 @@ try {
 }
 
 const { parseResume } = require('./utils/parser');
+const { TIERS, COMPANIES } = require('./utils/companies');
 const { decodeResume, isAnswerFinished, reviewResume } = require('./utils/ai');
 const { generateQuestions } = require('./utils/questions');
 const { TEXT_MODEL } = require('./utils/models');
@@ -27,7 +28,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const initSocket = require('./controllers/socketController');
 
-const APP_VERSION = '1.7'; // Keep in step with frontend/src/pages/LiveInterview.jsx
+const APP_VERSION = '1.8'; // Keep in step with frontend/src/pages/LiveInterview.jsx
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -119,6 +120,30 @@ app.post('/api/upload', upload.single('resume'), async (req, res) => {
     } catch (error) {
         console.error('Upload Error:', error);
         res.status(500).json({ success: false, message: 'Server error during upload/parsing.' });
+    }
+});
+
+// Endpoint: Companies for the company-based interview
+app.get('/api/companies', (req, res) => {
+    const tiers = Object.entries(TIERS).map(([id, { label, difficulty }]) => ({ id: Number(id), label, difficulty }));
+    res.json({ success: true, tiers, companies: COMPANIES });
+});
+
+// Endpoint: Read the text of a resume, without an AI review
+app.post('/api/read-resume', upload.single('resume'), async (req, res) => {
+    try {
+        const fileExt = path.extname(req.file?.originalname || '').toLowerCase();
+        if (!['.pdf', '.docx'].includes(fileExt)) {
+            return res.status(400).json({ success: false, message: 'Please upload a PDF or DOCX file.' });
+        }
+        const resumeText = await parseResume(req.file.buffer, fileExt);
+        if (!resumeText) {
+            return res.status(422).json({ success: false, message: 'We could not read any text in this file. If it is a scanned resume, please upload a text-based PDF or DOCX.' });
+        }
+        res.json({ success: true, resumeText });
+    } catch (error) {
+        console.error('Read Resume Error:', error);
+        res.status(500).json({ success: false, message: 'We could not read this resume. Please try another file.' });
     }
 });
 
