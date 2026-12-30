@@ -20,7 +20,7 @@ try {
 
 const { parseResume } = require('./utils/parser');
 const { TIERS, COMPANIES } = require('./utils/companies');
-const { decodeResume, isAnswerFinished, reviewResume } = require('./utils/ai');
+const { decodeResume, isAnswerFinished, reviewResume, transcribeAnswer } = require('./utils/ai');
 const { generateQuestions } = require('./utils/questions');
 const { TEXT_MODEL } = require('./utils/models');
 
@@ -28,7 +28,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const initSocket = require('./controllers/socketController');
 
-const APP_VERSION = '1.9'; // Keep in step with frontend/src/pages/LiveInterview.jsx
+const APP_VERSION = '1.10'; // Keep in step with frontend/src/pages/LiveInterview.jsx
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -144,6 +144,21 @@ app.post('/api/read-resume', upload.single('resume'), async (req, res) => {
     } catch (error) {
         console.error('Read Resume Error:', error);
         res.status(500).json({ success: false, message: 'We could not read this resume. Please try another file.' });
+    }
+});
+
+// Endpoint: Turn a spoken interview answer into text
+app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: 'No audio uploaded.' });
+        }
+        const { question, name, role } = req.body;
+        const text = await transcribeAnswer(req.file.buffer, req.file.originalname, { question, name, role });
+        res.json({ success: true, text });
+    } catch (error) {
+        console.error('Transcription Error:', error.message);
+        res.status(502).json({ success: false, message: 'Could not transcribe the answer.' });
     }
 });
 

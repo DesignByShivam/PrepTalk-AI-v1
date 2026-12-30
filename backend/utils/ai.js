@@ -1,6 +1,6 @@
 const Groq = require("groq-sdk");
 require('dotenv').config();
-const { TEXT_MODEL } = require('./models');
+const { TEXT_MODEL, SPEECH_MODEL } = require('./models');
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
@@ -116,6 +116,32 @@ async function decodeResume(resumeText, targetRole) {
 }
 
 /**
+ * Turns a recorded interview answer into text
+ * @param {Buffer} audio
+ * @param {string} filename - Its extension tells Groq the audio format
+ * @param {{ question?: string, name?: string, role?: string }} context - Helps with names and job terms
+ * @returns {Promise<string>} Empty if there was no speech
+ */
+async function transcribeAnswer(audio, filename, { question = '', name = '', role = '' }) {
+    const transcription = await groq.audio.transcriptions.create({
+        file: await Groq.toFile(audio, filename),
+        model: SPEECH_MODEL,
+        language: 'en',
+        // Groq allows 224 tokens here
+        prompt: `Job interview for a ${role.slice(0, 60)} role. The candidate is ${name.slice(0, 60)}. ${question.slice(0, 400)}`,
+        response_format: 'verbose_json'
+    });
+
+    // The model can invent words for silence, so drop the parts it doubts were speech
+    if (!Array.isArray(transcription.segments)) return (transcription.text || '').trim();
+    return transcription.segments
+        .filter(segment => !(segment.no_speech_prob > 0.6 && segment.avg_logprob < -0.5))
+        .map(segment => segment.text.trim())
+        .join(' ')
+        .trim();
+}
+
+/**
  * Decides if a candidate who went quiet has finished answering or is still thinking
  * @param {string} question
  * @param {string} answer
@@ -205,10 +231,10 @@ async function reviewResume(resumeText, { role, jobDescription }) {
 /**
  * Analyzes the user's interview answers specifically
  * @param {Array} interviewData - Array of { question, userAnswer }
- * @param {Object|null} company - Set for a company-based interview, see utils/companies.js
+ * @param {{ company?: Object, resumeText?: string, jobRole?: string }} context - The interview's setup
  * @returns {Promise<Object>} Structured feedback
  */
-async function analyzeInterview(interviewData, company) {
+async function analyzeInterview(interviewData, { company, resumeText, jobRole } = {}) {
     try {
         const prompt = `
             You are an expert Senior Interviewer and Career Coach.
@@ -216,10 +242,18 @@ async function analyzeInterview(interviewData, company) {
             ${company ? `It was a practice interview in the style of ${company.name} (${company.tier.label}). Score against this difficulty: ${company.tier.difficulty}. It valued: ${company.focus} In "overall_summary", say how ready the candidate is for this level. Never predict whether ${company.name} would hire them.` : ''}
 
             This was a spoken interview on a voice and video call. The answers are speech-to-text, so:
-            - Ignore spelling, punctuation, repeated words and likely mis-heard names. Judge what the candidate meant.
+            - Ignore spelling, punctuation, repeated words and mis-heard words. Judge what the candidate meant.
+            - If a phrase makes no sense, work out the likely meaning from the role and resume (for example "colour designer" for a product designer). Never treat a mis-heard word as a fact or a weakness, and don't call an answer fragmented because of it.
+            - Mention filler words only if you can see them in the answer.
             - Don't mark down remarks about the call itself, such as "can you hear me". Leave them out of the overall score.
-            - In "improved_answer", use only facts from the candidate's answers. Never invent numbers or results: write a placeholder such as [your result] instead.
-            
+
+            Rules for "improved_answer":
+            - Rewrite the candidate's own answer. Use only facts found in their answers or resume.
+            - Never invent a degree, employer, project, skill, number or result. If a stronger answer needs a detail you don't have, write a placeholder such as [a project you led] or [your result].
+
+            ${jobRole ? `Role: ${jobRole}` : ''}
+            ${resumeText ? `Candidate's resume (reference only, don't score it):\n            ${resumeText.slice(0, 4000)}` : 'No resume was given.'}
+
             Interview Data:
             ${JSON.stringify(interviewData, null, 2)}
 
@@ -283,11 +317,11 @@ async function analyzeInterview(interviewData, company) {
 /**
  * Scores a live interview from its real transcript
  * @param {Array} history - Chat history [{ role, content }]
- * @param {Object|null} company - Set for a company-based interview, see utils/companies.js
+ * @param {{ company?: Object, resumeText?: string, jobRole?: string }} context - The interview's setup
  * @returns {Promise<Object|null>} Feedback, or null if the user never answered
  * @throws If the AI could not produce a usable score
  */
-async function scoreLiveInterview(history, company) {
+async function scoreLiveInterview(history, { company, resumeText, jobRole } = {}) {
     // Pair each question with everything the user said before the next question
     const answers = [];
     let question = null;
@@ -303,7 +337,7 @@ async function scoreLiveInterview(history, company) {
     }
     if (answers.length === 0) return null;
 
-    const feedback = await analyzeInterview(answers, company);
+    const feedback = await analyzeInterview(answers, { company, resumeText, jobRole });
     const score = Number(feedback.overall_score);
     if (feedback.error || feedback.overall_score == null || !Number.isFinite(score)) {
         throw new Error(feedback.details || feedback.error || 'AI response had no overall score');
@@ -425,4 +459,4 @@ async function analyzeScreenContent(imageBase64) {
     }
 }
 
-module.exports = { decodeResume, isAnswerFinished, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };
+module.exports = { decodeResume, isAnswerFinished, transcribeAnswer, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };

@@ -4,12 +4,13 @@ import io from 'socket.io-client';
 import axios from 'axios';
 import AIAvatar from '../components/AIAvatar';
 import db from '../utils/db';
+import { recordAnswer } from '../utils/answerRecorder';
 import { getSavedMic, saveMic } from '../utils/savedMic';
 
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
 // Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
-const APP_VERSION = '1.9';
+const APP_VERSION = '1.10';
 
 // People pause to think, so silence alone doesn't end an answer:
 const LISTENING_HINT_MS = 2500; // show "I'm listening"
@@ -19,6 +20,7 @@ const MAX_PAUSE_MS = 10000; // move on even if the answer sounds unfinished
 const MAX_NUDGES = 2; // per question
 const TICK_MS = 250;
 const MAX_CAPTION_ERRORS = 3;
+const TRANSCRIBE_TIMEOUT_MS = 8000;
 
 const LiveInterview = () => {
     const location = useLocation();
@@ -58,6 +60,7 @@ const LiveInterview = () => {
     const socketRef = useRef(null);
     const answerRef = useRef(null); // The answer being spoken now, or null
     const lastQuestionRef = useRef('');
+    const submittingRef = useRef(null); // Promise while an answer is being turned into text and sent
     const [hint, setHint] = useState(''); // Small message while the user pauses
     const nudgesRef = useRef(0); // "Are you there?" count for the current question
     const captionErrorsRef = useRef(0);
@@ -347,10 +350,14 @@ const LiveInterview = () => {
         startRecognition(recognitionRef.current);
     };
 
-    // An answer is built from Chrome's live subtitles. Chrome ends them at each short pause,
+    // Chrome's live subtitles decide when an answer starts and ends. Chrome ends them at each short pause,
     // so the text is collected across restarts until the user has really finished.
+    // The answer is also recorded, because Groq turns speech into text more accurately.
     const beginAnswer = () => {
+        const track = getLiveMicTrack();
         const answer = {
+            track,
+            recorder: recordAnswer(track),
             savedCaptions: '',
             captions: '',
             lastSound: Date.now(),
@@ -362,6 +369,7 @@ const LiveInterview = () => {
 
     const dropAnswer = () => {
         clearInterval(answerRef.current?.timer);
+        answerRef.current?.recorder?.stop();
         answerRef.current = null;
     };
 
@@ -413,17 +421,48 @@ const LiveInterview = () => {
         if (finished && stillQuiet && micOnRef.current) submitAnswer();
     };
 
+    // More accurate text of the recorded answer, or the live subtitles if that isn't possible
+    const getFinalText = async (answer, audioPromise) => {
+        const captions = getCaptions(answer);
+        try {
+            const audio = await audioPromise;
+            // After a mic change the recording holds only part of the answer
+            if (!audio || answer.track !== getLiveMicTrack()) return captions;
+
+            const formData = new FormData();
+            formData.append('audio', audio, audio.type.includes('mp4') ? 'answer.mp4' : 'answer.webm');
+            formData.append('question', lastQuestionRef.current);
+            formData.append('name', db.getCurrentUser()?.name || '');
+            formData.append('role', jobRole || '');
+            const { data } = await axios.post(`${ENDPOINT}/api/transcribe`, formData, { timeout: TRANSCRIBE_TIMEOUT_MS });
+
+            const countWords = (text) => text.split(/\s+/).filter(Boolean).length;
+            const isComplete = countWords(data.text) >= countWords(captions) / 2;
+            return isComplete ? data.text : captions;
+        } catch (err) {
+            console.error("Transcription Error, using the live subtitles:", err);
+            return captions;
+        }
+    };
+
     const submitAnswer = () => {
-        const text = getCaptions(answerRef.current);
+        const answer = answerRef.current;
+        const captions = getCaptions(answer);
+        const audioPromise = answer.recorder?.stop();
         dropAnswer();
         recognitionRef.current?.abort();
         setHint('');
         setCurrentTranscript('');
-        if (!text) return;
+        if (!captions) return;
 
         setAiState('thinking');
-        setSubtitle({ text, type: 'user' }); // Show what the AI received until it replies
-        socketRef.current?.emit('user_audio_text', { text });
+        setSubtitle({ text: captions, type: 'user' });
+        submittingRef.current = getFinalText(answer, audioPromise).then((text) => {
+            submittingRef.current = null;
+            if (!socketRef.current) return; // Left the page
+            setSubtitle({ text, type: 'user' }); // Show what the AI received until it replies
+            socketRef.current.emit('user_audio_text', { text });
+        });
     };
 
     // Test Mic Function (Lobby)
@@ -485,7 +524,7 @@ const LiveInterview = () => {
     };
 
     // End the session: stop talking and listening, then wait for the scored report
-    const endInterview = () => {
+    const endInterview = async () => {
         const activeSocket = socketRef.current;
         if (!activeSocket?.connected || endingRef.current) return;
         endingRef.current = true;
@@ -493,6 +532,7 @@ const LiveInterview = () => {
         speechSynthesis.cancel();
         // Include an answer the user was still giving
         if (answerRef.current) submitAnswer();
+        await submittingRef.current;
         activeSocket.emit('end_interview');
     };
 

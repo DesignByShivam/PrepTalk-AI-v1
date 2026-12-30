@@ -93,7 +93,7 @@ module.exports = (io) => {
             const history = [...session.history];
 
             try {
-                const feedback = await scoreLiveInterview(history, session.context.company);
+                const feedback = await scoreLiveInterview(history, session.context);
                 socket.emit('interview_report', { duration, messageCount: history.length, feedback, history });
                 sessions.delete(socket.id);
             } catch (error) {
