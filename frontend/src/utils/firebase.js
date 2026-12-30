@@ -4,10 +4,10 @@ import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore'
 
 // These values are public by design. The rules in firestore.rules protect the data
 const app = initializeApp({
-    apiKey: 'FIREBASE_API_KEY_HERE',
-    authDomain: 'FIREBASE_PROJECT_ID_HERE.firebaseapp.com',
-    projectId: import.meta.env.VITE_FIREBASE_EMULATORS ? 'demo-preptalk' : 'FIREBASE_PROJECT_ID_HERE',
-    appId: 'FIREBASE_APP_ID_HERE'
+    apiKey: 'AIzaSyA4jK3iWq1kBujddGaAsjaHgzj2F3G-Z34',
+    authDomain: 'preptalk-ai-4ee7a.firebaseapp.com',
+    projectId: import.meta.env.VITE_FIREBASE_EMULATORS ? 'demo-preptalk' : 'preptalk-ai-4ee7a',
+    appId: '1:1007968285022:web:51647e1e2c523eddd89fcf'
 })
 
 export const auth = getAuth(app)

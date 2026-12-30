@@ -1,7 +1,7 @@
 const admin = require('firebase-admin');
 
 // The project id is public. It is only used to check that logins come from our Firebase project
-const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'FIREBASE_PROJECT_ID_HERE';
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'preptalk-ai-4ee7a';
 admin.initializeApp({ projectId: FIREBASE_PROJECT_ID });
 
 /**
