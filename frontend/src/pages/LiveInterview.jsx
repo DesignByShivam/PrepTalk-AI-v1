@@ -31,7 +31,6 @@ const LiveInterview = () => {
     else if (job) interviewTitle = `${jobRole} (job-specific)`;
 
     const [socket, setSocket] = useState(null);
-    const [isConnected, setIsConnected] = useState(false);
 
     // Audio Debugging State (Hoisted)
     const [audioDevices, setAudioDevices] = useState([]);
@@ -570,7 +569,6 @@ const LiveInterview = () => {
 
         newSocket.on('connect', () => {
             console.log("Socket connected:", newSocket.id);
-            setIsConnected(true);
             newSocket.emit('start_interview', {
                 studentName: currentUser.name || "Candidate",
                 jobRole: jobRole,

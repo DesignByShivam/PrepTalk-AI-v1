@@ -1,5 +1,4 @@
 import React from 'react'
-import { Link } from 'react-router-dom'
 
 const AboutUs = () => {
     return (
@@ -193,7 +192,7 @@ const AboutUs = () => {
                                 <div className="flex gap-4">
                                     <span className="material-symbols-outlined text-primary bg-primary/10 rounded-lg p-2 h-fit">verified_user</span>
                                     <div>
-                                        <h4 class="font-bold dark:text-white">Video-Based Realism</h4>
+                                        <h4 className="font-bold dark:text-white">Video-Based Realism</h4>
                                         <p className="text-[#6c6388] dark:text-gray-400 text-sm">Speak your answers out loud to an AI interviewer, like a real video call.</p>
                                     </div>
                                 </div>

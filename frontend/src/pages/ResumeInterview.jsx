@@ -1,9 +1,9 @@
 import React, { useState, useRef } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import api from '../utils/api'
 import { JOB_DOMAINS } from '../utils/jobRoles'
 
-const MockInterview = () => {
+const ResumeInterview = () => {
     const [resumeFile, setResumeFile] = useState(null)
     const [domain, setDomain] = useState('')
     const [role, setRole] = useState('')
@@ -331,4 +331,4 @@ const MockInterview = () => {
     )
 }
 
-export default MockInterview
+export default ResumeInterview

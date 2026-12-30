@@ -14,14 +14,14 @@ const Interview = () => {
 
     // New Interview Mode
     if (analysis && questions) {
-        return <InterviewRoom analysis={analysis} questions={questions} role={role} />
+        return <InterviewRoom questions={questions} role={role} />
     }
 
     return <InterviewMenu />
 }
 
 // Sub-component: The Active Interview Interface
-const InterviewRoom = ({ analysis, questions, role }) => {
+const InterviewRoom = ({ questions, role }) => {
     const navigate = useNavigate()
     const videoRef = useRef(null)
 
@@ -225,7 +225,7 @@ const InterviewRoom = ({ analysis, questions, role }) => {
                     const feedback = response.data.feedback;
 
                     // SAVE TO DATABASE
-                    const savedRecord = db.saveInterview({
+                    db.saveInterview({
                         role: role || "General Interview",
                         feedback: feedback,
                         questions: questions,

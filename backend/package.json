@@ -1,14 +1,11 @@
 {
-  "name": "backend",
-  "version": "1.0.0",
-  "description": "",
+  "name": "preptalk-backend",
+  "version": "1.12.0",
+  "description": "PrepTalk.AI API and live interview server",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "dependencies": {
     "cors": "^2.8.5",
     "dotenv": "^17.2.3",
@@ -22,5 +19,6 @@
   },
   "engines": {
     "node": ">=20"
-  }
+  },
+  "private": true
 }

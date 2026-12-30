@@ -4,19 +4,13 @@ import Home from './pages/Home'
 import Login from './pages/Login'
 import Interview from './pages/Interview'
 import Dashboard from './pages/Dashboard'
-import Onboarding from './pages/Onboarding'
 import Settings from './pages/Settings'
 import ResumeAnalyzer from './pages/ResumeAnalyzer'
-import MockInterview from './pages/GeneralMockInterview'
+import ResumeInterview from './pages/ResumeInterview'
 import CompanyInterview from './pages/CompanyInterview'
 import JobInterview from './pages/JobInterview'
 import LiveInterview from './pages/LiveInterview'
-
 import AboutUs from './pages/AboutUs'
-
-// Placeholder for other pages to be migrated
-// import Signup from './pages/Signup'
-// import Interview from './pages/Interview'
 
 import Navbar from './components/Navbar'
 import Footer from './components/Footer'
@@ -69,14 +63,6 @@ function App() {
                     }
                 />
                 <Route
-                    path="/onboarding"
-                    element={
-                        <ProtectedRoute>
-                            <Onboarding />
-                        </ProtectedRoute>
-                    }
-                />
-                <Route
                     path="/settings"
                     element={
                         <ProtectedRoute>
@@ -96,7 +82,7 @@ function App() {
                     path="/mock-interview"
                     element={
                         <ProtectedRoute>
-                            <MockInterview />
+                            <ResumeInterview />
                         </ProtectedRoute>
                     }
                 />
