@@ -8,6 +8,7 @@ import Onboarding from './pages/Onboarding'
 import Settings from './pages/Settings'
 import ResumeAnalyzer from './pages/ResumeAnalyzer'
 import MockInterview from './pages/GeneralMockInterview'
+import CompanyInterview from './pages/CompanyInterview'
 import LiveInterview from './pages/LiveInterview'
 
 import AboutUs from './pages/AboutUs'
@@ -85,6 +86,14 @@ function App() {
                     element={
                         <ProtectedRoute>
                             <MockInterview />
+                        </ProtectedRoute>
+                    }
+                />
+                <Route
+                    path="/company-interview"
+                    element={
+                        <ProtectedRoute>
+                            <CompanyInterview />
                         </ProtectedRoute>
                     }
                 />

@@ -119,15 +119,16 @@ async function decodeResume(resumeText, targetRole) {
  * Turns a recorded interview answer into text
  * @param {Buffer} audio
  * @param {string} filename - Its extension tells Groq the audio format
- * @param {{ jobRole?: string, studentName?: string }} context - Helps with names and job terms
+ * @param {{ question?: string, name?: string, role?: string }} context - Helps with names and job terms
  * @returns {Promise<string>} Empty if there was no speech
  */
-async function transcribeAnswer(audio, filename, { jobRole, studentName }) {
+async function transcribeAnswer(audio, filename, { question = '', name = '', role = '' }) {
     const transcription = await groq.audio.transcriptions.create({
         file: await Groq.toFile(audio, filename),
         model: SPEECH_MODEL,
         language: 'en',
-        prompt: `Job interview for ${jobRole || 'a job'}. The candidate is ${studentName || 'a student'}.`,
+        // Groq allows 224 tokens here
+        prompt: `Job interview for a ${role.slice(0, 60)} role. The candidate is ${name.slice(0, 60)}. ${question.slice(0, 400)}`,
         response_format: 'verbose_json'
     });
 
@@ -138,6 +139,38 @@ async function transcribeAnswer(audio, filename, { jobRole, studentName }) {
         .map(segment => segment.text.trim())
         .join(' ')
         .trim();
+}
+
+/**
+ * Decides if a candidate who went quiet has finished answering or is still thinking
+ * @param {string} question
+ * @param {string} answer
+ * @returns {Promise<boolean>}
+ */
+async function isAnswerFinished(question, answer) {
+    // Clear cases need no AI: stopped on a filler or joining word
+    if (/\b(and|or|but|so|because|like|basically|actually|the|a|an|to|of|for|with|is|was|my|um+|uh+)[\s.,…-]*$/i.test(answer)) return false;
+
+    const completion = await groq.chat.completions.create({
+        messages: [{
+            role: "user",
+            content: `
+                In a spoken job interview the candidate has been quiet for about 5 seconds.
+                Question: ${JSON.stringify(question)}
+                What they said so far (speech-to-text, may have errors): ${JSON.stringify(answer)}
+
+                Have they finished, or are they pausing to think?
+                - Not finished: it stops mid-sentence, only starts or announces an answer, or is only filler.
+                - Finished: it makes a complete point, even a short one, or it asks the interviewer something.
+                Return ONLY JSON: {"finished": true} or {"finished": false}
+            `
+        }],
+        model: TEXT_MODEL,
+        temperature: 0,
+        reasoning_effort: "low",
+        response_format: { type: "json_object" }
+    });
+    return JSON.parse(completion.choices[0]?.message?.content || '{}').finished !== false;
 }
 
 /**
@@ -198,14 +231,29 @@ async function reviewResume(resumeText, { role, jobDescription }) {
 /**
  * Analyzes the user's interview answers specifically
  * @param {Array} interviewData - Array of { question, userAnswer }
+ * @param {{ company?: Object, resumeText?: string, jobRole?: string }} context - The interview's setup
  * @returns {Promise<Object>} Structured feedback
  */
-async function analyzeInterview(interviewData) {
+async function analyzeInterview(interviewData, { company, resumeText, jobRole } = {}) {
     try {
         const prompt = `
             You are an expert Senior Interviewer and Career Coach.
             Evaluate the following mock interview responses.
-            
+            ${company ? `It was a practice interview in the style of ${company.name} (${company.tier.label}). Score against this difficulty: ${company.tier.difficulty}. It valued: ${company.focus} In "overall_summary", say how ready the candidate is for this level. Never predict whether ${company.name} would hire them.` : ''}
+
+            This was a spoken interview on a voice and video call. The answers are speech-to-text, so:
+            - Ignore spelling, punctuation, repeated words and mis-heard words. Judge what the candidate meant.
+            - If a phrase makes no sense, work out the likely meaning from the role and resume (for example "colour designer" for a product designer). Never treat a mis-heard word as a fact or a weakness, and don't call an answer fragmented because of it.
+            - Mention filler words only if you can see them in the answer.
+            - Don't mark down remarks about the call itself, such as "can you hear me". Leave them out of the overall score.
+
+            Rules for "improved_answer":
+            - Rewrite the candidate's own answer. Use only facts found in their answers or resume.
+            - Never invent a degree, employer, project, skill, number or result. If a stronger answer needs a detail you don't have, write a placeholder such as [a project you led] or [your result].
+
+            ${jobRole ? `Role: ${jobRole}` : ''}
+            ${resumeText ? `Candidate's resume (reference only, don't score it):\n            ${resumeText.slice(0, 4000)}` : 'No resume was given.'}
+
             Interview Data:
             ${JSON.stringify(interviewData, null, 2)}
 
@@ -269,10 +317,11 @@ async function analyzeInterview(interviewData) {
 /**
  * Scores a live interview from its real transcript
  * @param {Array} history - Chat history [{ role, content }]
+ * @param {{ company?: Object, resumeText?: string, jobRole?: string }} context - The interview's setup
  * @returns {Promise<Object|null>} Feedback, or null if the user never answered
  * @throws If the AI could not produce a usable score
  */
-async function scoreLiveInterview(history) {
+async function scoreLiveInterview(history, { company, resumeText, jobRole } = {}) {
     // Pair each question with everything the user said before the next question
     const answers = [];
     let question = null;
@@ -288,7 +337,7 @@ async function scoreLiveInterview(history) {
     }
     if (answers.length === 0) return null;
 
-    const feedback = await analyzeInterview(answers);
+    const feedback = await analyzeInterview(answers, { company, resumeText, jobRole });
     const score = Number(feedback.overall_score);
     if (feedback.error || feedback.overall_score == null || !Number.isFinite(score)) {
         throw new Error(feedback.details || feedback.error || 'AI response had no overall score');
@@ -307,33 +356,50 @@ async function scoreLiveInterview(history) {
     };
 }
 
+// Prompt section for a company-based interview, or nothing for a general one
+function describeCompany(company) {
+    if (!company) return '';
+    return `
+            This is a practice interview in the general style of ${company.name} (${company.tier.label}, difficulty: ${company.tier.difficulty}).
+            - Level and style: ${company.tier.style}
+            - Focus: ${company.focus}
+            - Every question must also fit the candidate's role. Don't ask people in design, marketing or other non-coding roles to write code.
+            - Where it fits, set questions in ${company.name}'s kind of business.
+            - This is a simulation. Never say you work for ${company.name} or that these are its real interview questions, and don't state facts about the company that you are unsure of.
+    `.trim();
+}
+
 /**
  * Generates a real-time conversational response for the live interview
  * @param {Array} history - Chat history [{ role, content }]
- * @param {Object} context - { resumeText, jobRole, studentName }
+ * @param {Object} context - { resumeText, jobRole, studentName, company }
  * @returns {Promise<string>}
  */
 async function generateLiveResponse(history, context) {
     try {
         const systemPrompt = `
-            You are an experienced, professional AI Interviewer named "PrepTalk Agent".
-            Your goal is to conduct a realistic job interview for the role of ${context.jobRole}.
-            Candidate Name: ${context.studentName}
-            
-            Context from Resume:
-            ${context.resumeText.slice(0, 2000)}... (truncated for context)
+            You are "PrepTalk Agent", an experienced and friendly interviewer on a live voice and video call.
+            You are interviewing ${context.studentName} for the role of ${context.jobRole}.
 
-            Guidelines:
-            1. Be professional, polite, but rigorous.
-            2. Ask one clear question at a time.
-            3. If the user answers, acknowledge it briefly and move to a follow-up or next topic.
-            4. Keep responses concise (under 3 sentences) to maintain a natural conversation flow.
-            5. Do not repeat the same question.
-            6. If the user asks for clarification, provide it.
-            7. Your reply is read aloud. Write plain spoken sentences: no markdown, lists or symbols.
-            8. Write only your own next turn. Never write several turns or answer for the candidate.
-            9. If an answer sounds cut off or unclear, ask the candidate to continue or repeat it.
-            10. CRITICAL: ALWAYS end your response with a question or a prompt for the user to continue. Never leave the conversation open-ended.
+            ${describeCompany(context.company)}
+
+            Context from Resume:
+            ${context.resumeText ? `${context.resumeText.slice(0, 2000)}... (truncated for context)` : 'No resume was given. Never claim to have read one. Ask about their background instead.'}
+
+            How the call works:
+            - The candidate speaks, and their speech reaches you as text. You can hear them. Your reply is spoken aloud to them.
+            - Never say you are text-based or cannot hear, and never ask them to type or write.
+            - Speech-to-text makes mistakes, mostly with names. Use the resume and the conversation to work out what they meant, and don't point out the mistakes.
+
+            How to respond:
+            1. Listen first. Base your next question on something specific the candidate just said, such as a decision, a problem or a result they mentioned. Ask why or how.
+            2. Move to a new topic only after one or two follow-ups, or if they have nothing to add.
+            3. If the answer was very short, unfinished or only filler words, don't judge it or change the topic. Kindly invite them to continue, or ask the same thing in a simpler way.
+            4. If they ask whether you can hear them, say yes and repeat your last question briefly.
+            5. If they ask you to clarify, do so. Don't give them a sample answer.
+            6. Repeated words and pauses are normal in speech. Never comment on them.
+            7. Ask one question at a time, in one or two short spoken sentences. No markdown, lists, symbols or examples in brackets.
+            8. Write only your own next turn, and always end it with a question or an invitation to continue.
 
             Current State: The interview is in progress. Respond naturally to the user's last input.
         `;
@@ -393,4 +459,4 @@ async function analyzeScreenContent(imageBase64) {
     }
 }
 
-module.exports = { decodeResume, transcribeAnswer, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };
+module.exports = { decodeResume, isAnswerFinished, transcribeAnswer, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };

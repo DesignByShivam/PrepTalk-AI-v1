@@ -3,7 +3,7 @@ import avatarImage from '../assets/ai-avatar.png';
 
 const AIAvatar = ({ isSpeaking, isListening, isThinking }) => {
     return (
-        <div className="relative flex items-center justify-center w-64 h-64 md:w-80 md:h-80 transition-all duration-300">
+        <div className="relative flex items-center justify-center w-36 h-36 md:w-[clamp(8rem,calc(100vh-25rem),20rem)] md:h-[clamp(8rem,calc(100vh-25rem),20rem)] transition-all duration-300">
             {/* Outer Pulse Ring - Speaking */}
             {isSpeaking && (
                 <div className="absolute w-full h-full rounded-full bg-primary/20 animate-ping opacity-75"></div>

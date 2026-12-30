@@ -5,19 +5,28 @@ import axios from 'axios';
 import AIAvatar from '../components/AIAvatar';
 import db from '../utils/db';
 import { recordAnswer } from '../utils/answerRecorder';
+import { getSavedMic, saveMic } from '../utils/savedMic';
 
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
-// How long the user must be quiet before their answer counts as finished
-const ANSWER_PAUSE_MS = 3000;
-// Voice needed before we treat sound as speech, so clicks and coughs don't count
-const MIN_VOICE_MS = 500;
-const TICK_MS = 100;
+// Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
+const APP_VERSION = '1.10';
+
+// People pause to think, so silence alone doesn't end an answer:
+const LISTENING_HINT_MS = 2500; // show "I'm listening"
+const CHECK_PAUSE_MS = 5000; // ask the AI if the answer sounds finished
+const NUDGE_MS = 8000; // nothing said yet: ask "Are you there?" aloud
+const MAX_PAUSE_MS = 10000; // move on even if the answer sounds unfinished
+const MAX_NUDGES = 2; // per question
+const TICK_MS = 250;
+const MAX_CAPTION_ERRORS = 3;
+const TRANSCRIBE_TIMEOUT_MS = 8000;
 
 const LiveInterview = () => {
     const location = useLocation();
     const navigate = useNavigate();
-    const { jobRole, resumeText, duration } = location.state || {};
+    const { jobRole, resumeText, duration, company } = location.state || {};
+    const interviewTitle = company ? `${jobRole} (${company.name} style)` : jobRole;
 
     const [socket, setSocket] = useState(null);
     const [isConnected, setIsConnected] = useState(false);
@@ -50,11 +59,16 @@ const LiveInterview = () => {
     const endingRef = useRef(false);
     const socketRef = useRef(null);
     const answerRef = useRef(null); // The answer being spoken now, or null
-    const submittingRef = useRef(null); // Promise while an answer is being transcribed and sent
-    const captionsOnRef = useRef(true); // Off if Chrome's live captions fail; recording still works
+    const lastQuestionRef = useRef('');
+    const submittingRef = useRef(null); // Promise while an answer is being turned into text and sent
+    const [hint, setHint] = useState(''); // Small message while the user pauses
+    const nudgesRef = useRef(0); // "Are you there?" count for the current question
+    const captionErrorsRef = useRef(0);
+    const heardRef = useRef(false); // Speech has reached us at least once, so the mic choice works
     const speakingRef = useRef(false);
     const micOnRef = useRef(false);
     micOnRef.current = micOn;
+    const canSwapMicRef = useRef(true); // The chosen mic is also the Windows default one
     const mediaRequestRef = useRef(0); // Ignores camera/mic requests that a newer one replaced
     const joiningRef = useRef(false);
     const utteranceRef = useRef(null); // Chrome can drop onend if nothing holds the utterance
@@ -84,13 +98,20 @@ const LiveInterview = () => {
     // 1. Ask for camera and mic as soon as the lobby opens.
     // Browsers hide device ids until permission is given, so ask first and list devices after.
     useEffect(() => {
+        window.scrollTo(0, 0); // The setup page may have been scrolled down
         // Deferred so React StrictMode's double mount asks only once
         const startTimer = setTimeout(() => startMediaPreview(), 0);
 
         // Plugging in or removing a headset
         const handleDeviceChange = async () => {
             await loadDevices();
-            if (streamRef.current && !getLiveMicTrack()) startMediaPreview('');
+            if (!streamRef.current) return;
+            if (!getLiveMicTrack()) return changeMic('');
+            // The earbuds used last time were just connected
+            const saved = getSavedMic();
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const isConnected = saved && devices.some(d => d.kind === 'audioinput' && d.deviceId === saved.deviceId);
+            if (isConnected && getLiveMicTrack()?.getSettings().deviceId !== saved.deviceId) changeMic(saved.deviceId);
         };
         navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
 
@@ -101,6 +122,7 @@ const LiveInterview = () => {
             // Cleanup media on unmount
             if (streamRef.current) {
                 streamRef.current.getTracks().forEach(t => t.stop());
+                streamRef.current = null;
             }
             if (audioContextRef.current) {
                 audioContextRef.current.close();
@@ -117,9 +139,12 @@ const LiveInterview = () => {
     const loadDevices = async () => {
         try {
             const devices = await navigator.mediaDevices.enumerateDevices();
-            setAudioDevices(devices.filter(device => device.kind === 'audioinput'));
+            const mics = devices.filter(device => device.kind === 'audioinput');
+            setAudioDevices(mics);
+            return mics;
         } catch (err) {
             console.error("Error enumerating devices:", err);
+            return [];
         }
     };
 
@@ -131,8 +156,35 @@ const LiveInterview = () => {
         }
     }, [isLobby, camOn]);
 
+    // Switch mic at any time, also during the interview
+    const changeMic = async (deviceId) => {
+        const isReady = await startMediaPreview(deviceId);
+        if (!isReady) return;
+        heardRef.current = false;
+        useMicTrackRef.current = true;
+        nudgesRef.current = 0;
+        recognitionRef.current?.abort(); // Restarts on the new mic if it was listening
+        if (answerRef.current) answerRef.current.lastSound = Date.now();
+        setHint('');
+    };
+
+    const pickMic = async (deviceId) => {
+        await changeMic(deviceId);
+        rememberMic();
+    };
+
+    const rememberMic = async () => {
+        const settings = getLiveMicTrack()?.getSettings();
+        if (!settings) return;
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        // "default" is only an alias, so save the real device behind it
+        const mic = devices.find(d => d.kind === 'audioinput' && d.groupId === settings.groupId
+            && !['default', 'communications'].includes(d.deviceId));
+        if (mic) saveMic(mic);
+    };
+
     // Returns true once the mic is live. The camera is optional.
-    const startMediaPreview = async (deviceId = selectedAudioDevice) => {
+    const startMediaPreview = async (deviceId = selectedAudioDevice || getSavedMic()?.deviceId) => {
         const requestId = ++mediaRequestRef.current;
         setMediaError(null); // Reset error
         try {
@@ -142,13 +194,23 @@ const LiveInterview = () => {
                 streamRef.current = null;
             }
 
-            const audio = deviceId ? { deviceId: { exact: deviceId } } : true;
+            const openStream = async (audio) => {
+                try {
+                    return await navigator.mediaDevices.getUserMedia({ video: true, audio });
+                } catch (err) {
+                    if (err.name === 'OverconstrainedError') throw err; // This mic is not connected
+                    console.warn("Camera and mic together failed, trying mic only:", err);
+                    return navigator.mediaDevices.getUserMedia({ audio });
+                }
+            };
             let stream;
+            let isMicMissing = false;
             try {
-                stream = await navigator.mediaDevices.getUserMedia({ video: true, audio });
+                stream = await openStream(deviceId ? { deviceId: { exact: deviceId } } : true);
             } catch (err) {
-                console.warn("Camera and mic together failed, trying mic only:", err);
-                stream = await navigator.mediaDevices.getUserMedia({ audio });
+                if (err.name !== 'OverconstrainedError') throw err;
+                isMicMissing = true;
+                stream = await openStream(true);
             }
             if (requestId !== mediaRequestRef.current) {
                 stream.getTracks().forEach(t => t.stop());
@@ -168,11 +230,19 @@ const LiveInterview = () => {
                 setMediaError("Your mic is on, but the camera could not start. Allow the camera from the icon next to the web address, or continue without it.");
             }
 
+            const micTrack = stream.getAudioTracks()[0];
+            const saved = getSavedMic();
+            if (isMicMissing && saved?.deviceId === deviceId) {
+                setMediaError(`Your last mic, ${saved.label}, is not connected. Now using ${micTrack.label}.`);
+            }
+
             // Setup Audio Visualization
             setupAudioVisualizer(stream);
 
-            setSelectedAudioDevice(stream.getAudioTracks()[0]?.getSettings().deviceId || '');
-            await loadDevices();
+            setSelectedAudioDevice(micTrack?.getSettings().deviceId || '');
+            const devices = await loadDevices();
+            const defaultMic = devices.find(d => d.deviceId === 'default');
+            canSwapMicRef.current = !defaultMic || defaultMic.groupId === micTrack?.getSettings().groupId;
             return true;
 
         } catch (err) {
@@ -215,11 +285,14 @@ const LiveInterview = () => {
 
         const dataArray = new Uint8Array(analyser.frequencyBinCount);
 
+        let noiseLevel = 0; // Steady background sound: drops at once, rises slowly
         const updateLevel = () => {
             if (!analyserRef.current) return;
             analyserRef.current.getByteFrequencyData(dataArray);
             const average = dataArray.reduce((acc, val) => acc + val, 0) / dataArray.length;
-            setAudioLevel(average); // 0-255
+            // Show only what rises above steady hiss, so a full bar means a real voice
+            noiseLevel = Math.min(average, noiseLevel + 0.1);
+            setAudioLevel(average - noiseLevel); // 0-255
 
             // Check for "Volume High but No Transcript" (Device Mismatch)
             if (average > 20 && !currentTranscript && aiState === 'listening') {
@@ -256,113 +329,139 @@ const LiveInterview = () => {
         }
     };
 
+    // Until something is heard, take turns between Chrome's two ways to open the mic.
+    // The second one always uses the Windows default mic, so skip it if the user chose another mic.
+    const tryOtherMic = () => {
+        if (!heardRef.current && canSwapMicRef.current) useMicTrackRef.current = !useMicTrackRef.current;
+    };
+
     const startListening = () => {
         if (!socketRef.current || !micOnRef.current || speakingRef.current || endingRef.current) return;
         if (!answerRef.current) beginAnswer();
         answerRef.current.lastSound = Date.now(); // Unmuting shouldn't count the muted time as a pause
+        setHint('');
         setAiState('listening');
         startCaptions();
     };
 
     const startCaptions = () => {
-        if (!recognitionRef.current || !captionsOnRef.current || !answerRef.current) return;
-        if (!micOnRef.current || endingRef.current) return;
+        if (!recognitionRef.current || !answerRef.current) return;
+        if (!micOnRef.current || speakingRef.current || endingRef.current) return;
         startRecognition(recognitionRef.current);
     };
 
-    const getMicLevel = () => {
-        const analyser = analyserRef.current;
-        if (!analyser) return 0;
-        const data = new Uint8Array(analyser.frequencyBinCount);
-        analyser.getByteFrequencyData(data);
-        return data.reduce((sum, value) => sum + value, 0) / data.length;
-    };
-
-    // Records the whole answer. Chrome's captions stop at every short pause and miss words,
-    // so they are only shown live and used as a backup.
+    // Chrome's live subtitles decide when an answer starts and ends. Chrome ends them at each short pause,
+    // so the text is collected across restarts until the user has really finished.
+    // The answer is also recorded, because Groq turns speech into text more accurately.
     const beginAnswer = () => {
-        audioContextRef.current?.resume();
         const track = getLiveMicTrack();
         const answer = {
             track,
             recorder: recordAnswer(track),
-            recordingSince: Date.now(),
             savedCaptions: '',
             captions: '',
-            voiceMs: 0,
-            noiseLevel: 4,
-            lastSound: Date.now()
+            lastSound: Date.now(),
+            checked: false // Already asked the AI about the current pause
         };
         answer.timer = setInterval(() => checkAnswer(answer), TICK_MS);
         answerRef.current = answer;
     };
 
-    const getCaptions = (answer) => `${answer.savedCaptions} ${answer.captions}`.trim();
-    const hasSpeech = (answer) => answer.voiceMs >= MIN_VOICE_MS || getCaptions(answer).length > 0;
+    const dropAnswer = () => {
+        clearInterval(answerRef.current?.timer);
+        answerRef.current?.recorder?.stop();
+        answerRef.current = null;
+    };
 
-    // Runs while the user answers, and sends the answer once they have really stopped
+    const getCaptions = (answer) => `${answer.savedCaptions} ${answer.captions}`.trim();
+
+    // Runs while the user answers. Decides when to wait, reassure, or move on
     const checkAnswer = (answer) => {
         if (!micOnRef.current) return;
-        const now = Date.now();
+        const quietFor = Date.now() - answer.lastSound;
+        if (quietFor < LISTENING_HINT_MS) return;
 
-        // Follow the room's background noise: drop at once, rise slowly
-        const level = getMicLevel();
-        const isVoice = level > Math.max(12, answer.noiseLevel * 1.8);
-        answer.noiseLevel = Math.min(level, answer.noiseLevel * 1.01 + 0.02);
-        if (isVoice) {
-            answer.voiceMs += TICK_MS;
-            answer.lastSound = now;
+        if (!getCaptions(answer)) {
+            if (quietFor < NUDGE_MS) setHint("I'm listening, take your time...");
+            else if (nudgesRef.current < MAX_NUDGES) nudge();
+            else setHint(`I can't hear you on ${getLiveMicTrack()?.label || 'this mic'}. Choose another mic at the top of your video.`);
+            return;
         }
 
-        if (hasSpeech(answer)) {
-            if (now - answer.lastSound >= ANSWER_PAUSE_MS) submitAnswer();
-        } else if (!isVoice && now - answer.recordingSince > 15000) {
-            // Still thinking: don't keep recording the silence
-            answer.recorder?.restart();
-            answer.recordingSince = now;
-            answer.voiceMs = 0;
+        setHint("I'm listening, take your time...");
+        if (quietFor >= MAX_PAUSE_MS) {
+            submitAnswer();
+        } else if (quietFor >= CHECK_PAUSE_MS && !answer.checked) {
+            answer.checked = true;
+            checkIfFinished(answer);
         }
     };
 
-    // Turns the recording into text on the backend, or falls back to the live captions
-    const transcribeAnswer = async (answer) => {
-        const captions = getCaptions(answer);
-        const audio = await answer.recorder?.stop();
-        if (!hasSpeech(answer)) return { text: '' };
-        // A mic that was unplugged midway only recorded part of the answer
-        if (!audio || answer.track.readyState !== 'live') return { text: captions };
+    const nudge = () => {
+        nudgesRef.current++;
+        dropAnswer();
+        tryOtherMic();
+        speakResponse("Are you there? I'm listening, take your time.");
+    };
 
+    // The user paused for a while: does the answer sound complete, or are they still thinking?
+    const checkIfFinished = async (answer) => {
+        const pauseStart = answer.lastSound;
+        let finished = true;
         try {
+            const { data } = await axios.post(`${ENDPOINT}/api/answer-finished`,
+                { question: lastQuestionRef.current, answer: getCaptions(answer) }, { timeout: 5000 });
+            finished = data.finished;
+        } catch (err) {
+            console.error("Answer Check Error:", err);
+        }
+
+        // They may have started talking again while we checked
+        const stillQuiet = answerRef.current === answer && answer.lastSound === pauseStart;
+        if (finished && stillQuiet && micOnRef.current) submitAnswer();
+    };
+
+    // More accurate text of the recorded answer, or the live subtitles if that isn't possible
+    const getFinalText = async (answer, audioPromise) => {
+        const captions = getCaptions(answer);
+        try {
+            const audio = await audioPromise;
+            // After a mic change the recording holds only part of the answer
+            if (!audio || answer.track !== getLiveMicTrack()) return captions;
+
             const formData = new FormData();
             formData.append('audio', audio, audio.type.includes('mp4') ? 'answer.mp4' : 'answer.webm');
-            formData.append('jobRole', jobRole);
-            formData.append('studentName', db.getCurrentUser()?.name || '');
-            const { data } = await axios.post(`${ENDPOINT}/api/transcribe`, formData, { timeout: 20000 });
-            return { text: data.text || captions };
+            formData.append('question', lastQuestionRef.current);
+            formData.append('name', db.getCurrentUser()?.name || '');
+            formData.append('role', jobRole || '');
+            const { data } = await axios.post(`${ENDPOINT}/api/transcribe`, formData, { timeout: TRANSCRIBE_TIMEOUT_MS });
+
+            const countWords = (text) => text.split(/\s+/).filter(Boolean).length;
+            const isComplete = countWords(data.text) >= countWords(captions) / 2;
+            return isComplete ? data.text : captions;
         } catch (err) {
-            console.error("Transcription Error:", err);
-            return { text: captions, failed: true };
+            console.error("Transcription Error, using the live subtitles:", err);
+            return captions;
         }
     };
 
     const submitAnswer = () => {
         const answer = answerRef.current;
-        answerRef.current = null;
-        clearInterval(answer.timer);
+        const captions = getCaptions(answer);
+        const audioPromise = answer.recorder?.stop();
+        dropAnswer();
         recognitionRef.current?.abort();
-        setAiState('thinking');
+        setHint('');
+        setCurrentTranscript('');
+        if (!captions) return;
 
-        submittingRef.current = transcribeAnswer(answer).then(({ text, failed }) => {
+        setAiState('thinking');
+        setSubtitle({ text: captions, type: 'user' });
+        submittingRef.current = getFinalText(answer, audioPromise).then((text) => {
             submittingRef.current = null;
-            setCurrentTranscript('');
-            // Don't send empty or very short noise
-            if (text.trim().length > 1) {
-                socketRef.current?.emit('user_audio_text', { text });
-                setSubtitle({ text, type: 'user' }); // Show what the AI received until it replies
-                return;
-            }
-            if (failed) setSubtitle({ text: 'Your answer could not be processed. Please say it again.', type: 'system' });
-            startListening();
+            if (!socketRef.current) return; // Left the page
+            setSubtitle({ text, type: 'user' }); // Show what the AI received until it replies
+            socketRef.current.emit('user_audio_text', { text });
         });
     };
 
@@ -376,19 +475,21 @@ const LiveInterview = () => {
         setTestResult(null);
 
         const recognition = new window.webkitSpeechRecognition();
-        recognition.lang = 'en-IN';
+        recognition.lang = 'en-US'; // Same settings as the interview
         recognition.continuous = false;
         recognition.interimResults = false;
 
         recognition.onresult = (event) => {
             const text = event.results[0][0].transcript;
+            heardRef.current = true;
+            rememberMic();
             setTestResult({ success: true, text: text });
             setIsTestingMic(false);
         };
 
         recognition.onerror = (event) => {
             console.error("Speech Recognition Error:", event.error);
-            if (event.error === 'audio-capture') useMicTrackRef.current = false; // Next test uses the default mic
+            if (event.error === 'audio-capture' || event.error === 'no-speech') tryOtherMic(); // For the next test
             let errorMsg = "No speech detected.";
             if (event.error === 'not-allowed') errorMsg = "Microphone permission denied.";
             if (event.error === 'no-speech') errorMsg = "No audio detected. Check Input Connection.";
@@ -459,6 +560,7 @@ const LiveInterview = () => {
         socketRef.current = newSocket;
         setSocket(newSocket);
         setIsLobby(false); // Switch to Active View
+        window.scrollTo(0, 0);
 
         newSocket.on('connect', () => {
             console.log("Socket connected:", newSocket.id);
@@ -466,7 +568,8 @@ const LiveInterview = () => {
             newSocket.emit('start_interview', {
                 studentName: currentUser.name || "Candidate",
                 jobRole: jobRole,
-                resumeText: resumeText || "No resume provided."
+                resumeText,
+                company
             });
         });
 
@@ -486,6 +589,9 @@ const LiveInterview = () => {
             if (endingRef.current) return;
             setAiState('speaking');
             setAiResponseText(data.text);
+            lastQuestionRef.current = data.text;
+            nudgesRef.current = 0;
+            setHint('');
             speakResponse(data.text);
         });
 
@@ -503,15 +609,15 @@ const LiveInterview = () => {
             const feedbackData = report.feedback;
 
             db.saveInterview({
-                role: jobRole || "Live Interview",
+                role: interviewTitle || "Live Interview",
                 feedback: feedbackData,
                 questions: report.history.filter(m => m.role === 'assistant').map(m => ({ question: m.content })),
                 answers: report.history.filter(m => m.role === 'user').map(m => ({ userAnswer: m.content })),
                 duration: report.duration,
-                type: "Live Video"
+                type: company ? "Company-Based" : "Live Video"
             });
 
-            navigate('/interview', { state: { feedback: feedbackData, role: jobRole || "Live Interview" } });
+            navigate('/interview', { state: { feedback: feedbackData, role: interviewTitle || "Live Interview" } });
         });
     };
 
@@ -571,17 +677,23 @@ const LiveInterview = () => {
         const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (SpeechRecognition) {
             const recognition = new SpeechRecognition();
-            recognition.continuous = true; // Keep going through short pauses
+            // These settings heard a real user. Continuous 'en-IN' subtitles did not, so test on a laptop before changing them
+            recognition.continuous = false;
             recognition.interimResults = true;
-            recognition.lang = 'en-IN';
+            recognition.lang = 'en-US';
 
             recognition.onresult = (event) => {
                 const answer = answerRef.current;
-                if (!answer) return;
+                if (!answer || speakingRef.current) return;
                 answer.captions = Array.from(event.results)
                     .map(result => result[0].transcript.trim())
                     .join(' ');
+                captionErrorsRef.current = 0;
+                if (!heardRef.current) rememberMic();
+                heardRef.current = true;
                 answer.lastSound = Date.now();
+                answer.checked = false;
+                setHint('Hearing you...');
 
                 const text = getCaptions(answer);
                 setCurrentTranscript(text);
@@ -589,25 +701,39 @@ const LiveInterview = () => {
             };
 
             recognition.onerror = (event) => {
-                if (event.error === 'no-speech' || event.error === 'aborted') return;
+                if (event.error === 'aborted') return;
+                if (event.error === 'no-speech') return tryOtherMic();
                 console.error("Speech Recognition Error:", event.error);
-                if (event.error === 'audio-capture' && useMicTrackRef.current) {
-                    useMicTrackRef.current = false; // onend retries with the default mic
-                    return;
-                }
-                captionsOnRef.current = false; // The recording still captures the answer
+                if (event.error === 'audio-capture' && !heardRef.current) tryOtherMic();
+
+                captionErrorsRef.current++;
+                if (event.error !== 'not-allowed' && captionErrorsRef.current < MAX_CAPTION_ERRORS) return; // onend retries
+
+                // Say what is wrong instead of appearing to listen
+                const messages = {
+                    'not-allowed': 'Chrome is blocking the microphone. Allow it from the icon next to the web address, then press the mic button.',
+                    'audio-capture': 'No microphone found. Connect one, then press the mic button.',
+                    'network': 'Chrome could not reach its speech service. Check your internet, then press the mic button.'
+                };
+                micOnRef.current = false;
+                setMicOn(false);
+                setAiState('idle');
+                setHint('');
+                setSubtitle({ text: messages[event.error] || `Speech recognition failed (${event.error}). Press the mic button to try again.`, type: 'system' });
             };
 
             recognition.onend = () => {
-                // Chrome ends captions now and then: keep the text so far and carry on
+                // Chrome ends the subtitles at each short pause: keep the text so far and carry on
                 const answer = answerRef.current;
                 if (!answer) return;
                 answer.savedCaptions = getCaptions(answer);
                 answer.captions = '';
-                setTimeout(startCaptions, 250);
+                setTimeout(startCaptions, captionErrorsRef.current > 0 ? 1000 : 50);
             };
 
             recognitionRef.current = recognition;
+        } else {
+            setSubtitle({ text: 'This browser cannot turn speech into text. Please use Google Chrome.', type: 'system' });
         }
 
         // Leaving the page: stop talking, listening and the session
@@ -620,11 +746,7 @@ const LiveInterview = () => {
                 recognitionRef.current.abort();
                 recognitionRef.current = null;
             }
-            if (answerRef.current) {
-                clearInterval(answerRef.current.timer);
-                answerRef.current.recorder?.stop();
-                answerRef.current = null;
-            }
+            dropAnswer();
             socketRef.current = null;
             socket?.off('disconnect');
             socket?.disconnect();
@@ -650,6 +772,7 @@ const LiveInterview = () => {
             streamRef.current.getAudioTracks().forEach(t => t.enabled = true);
             setMicOn(true);
             micOnRef.current = true;
+            captionErrorsRef.current = 0;
             setSubtitle({ text: 'Microphone Active', type: 'system' });
             setTimeout(() => setSubtitle({ text: '', type: '' }), 2000);
 
@@ -810,7 +933,7 @@ const LiveInterview = () => {
 
                             <select
                                 value={selectedAudioDevice}
-                                onChange={(e) => startMediaPreview(e.target.value)}
+                                onChange={(e) => pickMic(e.target.value)}
                                 className="w-full bg-white border border-gray-200 text-gray-900 text-sm rounded-lg p-2.5 focus:ring-primary focus:border-primary outline-none shadow-sm"
                             >
                                 {audioDevices.map((device, idx) => (
@@ -873,6 +996,7 @@ const LiveInterview = () => {
                         <div>
                             <span className="text-primary font-bold tracking-wider text-xs uppercase mb-2 block">Preparation</span>
                             <h1 className="text-4xl font-black mb-3 text-gray-900">Setup your Interview</h1>
+                            <p className="text-xs text-gray-400 mb-2">Version {APP_VERSION}</p>
                             <p className="text-gray-500 leading-relaxed">Ensure your camera and microphone are working. Find a quiet spot. When you're ready, click Join to meet your AI interviewer.</p>
                         </div>
 
@@ -895,6 +1019,17 @@ const LiveInterview = () => {
                                     <p className="text-xs text-gray-500">{jobRole}</p>
                                 </div>
                             </div>
+                            {company && (
+                                <div className="flex items-center gap-4 p-4 bg-white rounded-2xl border border-gray-100 shadow-sm">
+                                    <div className="w-10 h-10 rounded-full bg-green-50 flex items-center justify-center text-green-600">
+                                        <span className="material-symbols-outlined">apartment</span>
+                                    </div>
+                                    <div>
+                                        <p className="font-bold text-sm text-gray-900">Interview Style</p>
+                                        <p className="text-xs text-gray-500">{company.name}, {company.difficulty.toLowerCase()} level</p>
+                                    </div>
+                                </div>
+                            )}
                         </div>
 
                         <button
@@ -911,14 +1046,20 @@ const LiveInterview = () => {
     }
 
     // ACTIVE INTERVIEW VIEW (Light Theme)
+    const statusText = hint || {
+        speaking: 'The interviewer is speaking...',
+        listening: 'Your turn. Please speak.',
+        thinking: 'Thinking about your answer...'
+    }[aiState];
+
     return (
-        <div className="h-screen bg-gray-50 text-gray-900 flex flex-col overflow-hidden font-display">
+        <div className="h-[calc(100vh-4rem)] bg-gray-50 text-gray-900 flex flex-col overflow-hidden font-display">
             {/* Top Bar */}
-            <div className="h-16 border-b border-gray-200 flex items-center justify-between px-6 bg-white/80 backdrop-blur-sm z-30 relative shadow-sm">
+            <div className="h-16 shrink-0 border-b border-gray-200 flex items-center justify-between px-6 bg-white/80 backdrop-blur-sm z-30 relative shadow-sm">
                 <div className="flex items-center gap-3">
                     <div className="w-3 h-3 rounded-full bg-red-500 animate-pulse shadow-[0_0_10px_rgba(239,68,68,0.5)]"></div>
                     <span className="font-bold tracking-wide text-sm md:text-base text-gray-900">LIVE SESSION</span>
-                    <span className="text-[10px] uppercase bg-gray-100 border border-gray-200 text-gray-600 px-2 py-1 rounded ml-2 font-bold">{jobRole}</span>
+                    <span className="text-[10px] uppercase bg-gray-100 border border-gray-200 text-gray-600 px-2 py-1 rounded ml-2 font-bold">{interviewTitle}</span>
                 </div>
                 <div className="font-mono text-xl font-bold text-primary bg-blue-50 px-4 py-1 rounded-lg border border-blue-100 shadow-inner">
                     {formatTime(timeLeft)}
@@ -926,20 +1067,22 @@ const LiveInterview = () => {
             </div>
 
             {/* Main Content Grid */}
-            <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-4 p-4 md:p-6 relative">
+            {/* min-h-0 lets the cards shrink, so the controls below always stay on screen */}
+            <div className="flex-1 min-h-0 grid grid-cols-1 grid-rows-2 md:grid-cols-2 md:grid-rows-1 gap-4 p-4 md:p-6 relative">
 
                 {/* Left: AI Avatar */}
-                <div className="flex flex-col items-center justify-center bg-white rounded-3xl border border-gray-200 relative overflow-hidden shadow-sm">
+                <div className="min-h-0 flex flex-col items-center justify-center bg-white rounded-3xl border border-gray-200 relative overflow-hidden shadow-sm">
                     {/* removed dark gradients */}
                     <AIAvatar isSpeaking={aiState === 'speaking'} isListening={aiState === 'listening'} isThinking={aiState === 'thinking'} />
 
                     {/* Captions / Chat Bubble */}
                     {(aiResponseText || currentTranscript || subtitle.text) && (
-                        <div className="absolute bottom-6 w-[90%] md:w-3/4 flex flex-col gap-2 pointer-events-none z-30">
+                        <div className="absolute bottom-6 max-h-[80%] w-[90%] md:w-3/4 flex flex-col gap-2 pointer-events-none z-30">
                             {/* Subtitles Container */}
                             <div className={`p-4 rounded-xl backdrop-blur-xl border border-white/40 shadow-xl transition-all duration-300 ${subtitle.type === 'ai' ? 'bg-blue-600/90 self-start text-left text-white' : subtitle.type === 'user' ? 'bg-gray-100/90 self-end text-right text-gray-800' : subtitle.type === 'system' ? 'bg-red-100 self-center text-center text-red-600' : 'opacity-0'}`}>
                                 <p className="font-medium leading-relaxed">
-                                    {subtitle.text || aiResponseText || currentTranscript}
+                                    {/* Long answers: show the latest words, the full text is still sent */}
+                                    {subtitle.type === 'user' && subtitle.text.length > 220 ? `...${subtitle.text.slice(-220)}` : subtitle.text || aiResponseText || currentTranscript}
                                 </p>
                             </div>
                         </div>
@@ -947,12 +1090,12 @@ const LiveInterview = () => {
                 </div>
 
                 {/* Right: User Video */}
-                <div className={`flex flex-col items-center justify-center bg-black rounded-3xl border relative overflow-hidden group shadow-inner transition-all duration-300 ${audioLevel > 15 ? 'border-primary shadow-[0_0_20px_rgba(37,99,235,0.3)]' : 'border-gray-800'}`}>
+                <div className={`min-h-0 flex flex-col items-center justify-center bg-black rounded-3xl border relative overflow-hidden group shadow-inner transition-all duration-300 ${audioLevel > 15 ? 'border-primary shadow-[0_0_20px_rgba(37,99,235,0.3)]' : 'border-gray-800'}`}>
                     <video
                         ref={userVideoRef}
                         autoPlay
                         muted
-                        className={`w-full h-full object-cover transform scale-x-[-1] transition-opacity duration-500 ${camOn ? 'opacity-100' : 'opacity-0'}`}
+                        className={`absolute inset-0 w-full h-full object-cover transform scale-x-[-1] transition-opacity duration-500 ${camOn ? 'opacity-100' : 'opacity-0'}`}
                     />
                     {!camOn && (
                         <div className="absolute inset-0 flex items-center justify-center text-gray-500 flex-col gap-2 bg-gray-900">
@@ -960,6 +1103,23 @@ const LiveInterview = () => {
                             <p>Camera Off</p>
                         </div>
                     )}
+
+                    {/* The mic in use, so a wrong one is easy to notice and change */}
+                    <label className="absolute top-4 left-4 max-w-[70%] flex items-center gap-1 bg-black/60 backdrop-blur px-2 py-1 rounded-lg text-white text-xs z-10 border border-white/10">
+                        <span className="material-symbols-outlined !text-base">mic</span>
+                        <select
+                            value={selectedAudioDevice}
+                            onChange={(e) => pickMic(e.target.value)}
+                            aria-label="Microphone in use"
+                            className="min-w-0 truncate bg-transparent outline-none cursor-pointer"
+                        >
+                            {audioDevices.map((device, idx) => (
+                                <option key={device.deviceId} value={device.deviceId} className="text-gray-900">
+                                    {device.label || `Microphone ${idx + 1}`}
+                                </option>
+                            ))}
+                        </select>
+                    </label>
 
                     {/* Self View Label */}
                     <div className="absolute top-4 right-4 bg-black/60 backdrop-blur px-3 py-1 rounded-lg text-white text-xs z-10 font-bold tracking-wider border border-white/10">YOU</div>
@@ -1008,7 +1168,12 @@ const LiveInterview = () => {
             </div>
 
             {/* Bottom Controls */}
-            <div className="h-24 bg-white border-t border-gray-200 flex items-center justify-center gap-6 relative px-8 shadow-[0_-5px_20px_rgba(0,0,0,0.05)]">
+            <div className="h-24 shrink-0 bg-white border-t border-gray-200 flex items-center justify-center gap-6 relative px-8 shadow-[0_-5px_20px_rgba(0,0,0,0.05)]">
+                {statusText && (
+                    <div role="status" className="absolute bottom-full mb-3 left-1/2 -translate-x-1/2 z-40 w-max max-w-[90%] px-4 py-2 rounded-full bg-green-50 border border-green-200 text-green-700 text-sm font-bold shadow-lg">
+                        {statusText}
+                    </div>
+                )}
 
                 <button
                     onClick={toggleMic}

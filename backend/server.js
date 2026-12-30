@@ -19,13 +19,16 @@ try {
 }
 
 const { parseResume } = require('./utils/parser');
-const { decodeResume, reviewResume, transcribeAnswer } = require('./utils/ai');
+const { TIERS, COMPANIES } = require('./utils/companies');
+const { decodeResume, isAnswerFinished, reviewResume, transcribeAnswer } = require('./utils/ai');
 const { generateQuestions } = require('./utils/questions');
 const { TEXT_MODEL } = require('./utils/models');
 
 const http = require('http');
 const { Server } = require('socket.io');
 const initSocket = require('./controllers/socketController');
+
+const APP_VERSION = '1.10'; // Keep in step with frontend/src/pages/LiveInterview.jsx
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -120,18 +123,54 @@ app.post('/api/upload', upload.single('resume'), async (req, res) => {
     }
 });
 
+// Endpoint: Companies for the company-based interview
+app.get('/api/companies', (req, res) => {
+    const tiers = Object.entries(TIERS).map(([id, { label, difficulty }]) => ({ id: Number(id), label, difficulty }));
+    res.json({ success: true, tiers, companies: COMPANIES });
+});
+
+// Endpoint: Read the text of a resume, without an AI review
+app.post('/api/read-resume', upload.single('resume'), async (req, res) => {
+    try {
+        const fileExt = path.extname(req.file?.originalname || '').toLowerCase();
+        if (!['.pdf', '.docx'].includes(fileExt)) {
+            return res.status(400).json({ success: false, message: 'Please upload a PDF or DOCX file.' });
+        }
+        const resumeText = await parseResume(req.file.buffer, fileExt);
+        if (!resumeText) {
+            return res.status(422).json({ success: false, message: 'We could not read any text in this file. If it is a scanned resume, please upload a text-based PDF or DOCX.' });
+        }
+        res.json({ success: true, resumeText });
+    } catch (error) {
+        console.error('Read Resume Error:', error);
+        res.status(500).json({ success: false, message: 'We could not read this resume. Please try another file.' });
+    }
+});
+
 // Endpoint: Turn a spoken interview answer into text
 app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, message: 'No audio uploaded.' });
         }
-        const { jobRole, studentName } = req.body;
-        const text = await transcribeAnswer(req.file.buffer, req.file.originalname, { jobRole, studentName });
+        const { question, name, role } = req.body;
+        const text = await transcribeAnswer(req.file.buffer, req.file.originalname, { question, name, role });
         res.json({ success: true, text });
     } catch (error) {
-        console.error('Transcription Error:', error);
+        console.error('Transcription Error:', error.message);
         res.status(502).json({ success: false, message: 'Could not transcribe the answer.' });
+    }
+});
+
+// Endpoint: Has the candidate finished answering, or are they still thinking?
+app.post('/api/answer-finished', async (req, res) => {
+    try {
+        const { question, answer } = req.body;
+        if (!answer) return res.status(400).json({ success: false, message: 'No answer given.' });
+        res.json({ success: true, finished: await isAnswerFinished(question || '', answer) });
+    } catch (error) {
+        console.error('Answer Check Error:', error);
+        res.status(502).json({ success: false, message: 'Could not check the answer.' });
     }
 });
 
@@ -251,6 +290,7 @@ app.post('/api/auth/verify-otp', (req, res) => {
 });
 
 httpServer.listen(PORT, () => {
+    console.log(`PrepTalk version ${APP_VERSION}`);
     console.log(`Server running on http://localhost:${PORT}`);
     console.log(`Socket.IO Server running`);
     console.log(`AI Engine: Groq (${TEXT_MODEL})`);

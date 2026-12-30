@@ -616,11 +616,11 @@ const InterviewMenu = () => {
                                     </div>
                                     <h3 className="text-[#131118] dark:text-white text-xl font-bold mb-3">Company-Wise</h3>
                                     <p className="text-[#6c6388] dark:text-gray-400 text-base font-normal leading-relaxed mb-8 flex-1">
-                                        Practice with real-world questions from specific tech giants like Google, Meta, or Amazon.
+                                        Practice in the interview style of companies like Google, Flipkart, or TCS, at their level of difficulty.
                                     </p>
-                                    <button className="w-full h-12 rounded-xl bg-primary text-white font-bold tracking-wide hover:bg-primary/90 transition-all flex items-center justify-center gap-2">
+                                    <Link to="/company-interview" className="w-full h-12 rounded-xl bg-primary text-white font-bold tracking-wide hover:bg-primary/90 transition-all flex items-center justify-center gap-2">
                                         Select Company
-                                    </button>
+                                    </Link>
                                 </div>
                                 {/* Role Focused */}
                                 <div className="group card-hover bg-white dark:bg-white/5 border border-[#f1f0f4] dark:border-white/10 p-8 rounded-2xl flex flex-col items-center text-center shadow-sm hover:shadow-xl transition-all h-full">

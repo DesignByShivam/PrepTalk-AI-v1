@@ -1,4 +1,5 @@
 const { generateLiveResponse, analyzeScreenContent, scoreLiveInterview } = require('../utils/ai');
+const { getCompany } = require('../utils/companies');
 
 // Store active interview sessions
 // Map<socketId, { context: Object, history: Array }>
@@ -11,16 +12,19 @@ module.exports = (io) => {
         // Initialize session
         socket.on('start_interview', async (data) => {
             const { resumeText, jobRole, studentName } = data;
-            console.log(`Starting interview for ${studentName} (${jobRole})`);
+            const company = getCompany(data.company);
+            console.log(`Starting interview for ${studentName} (${jobRole}${company ? `, ${company.name} style` : ''})`);
 
             sessions.set(socket.id, {
-                context: { resumeText, jobRole, studentName },
+                context: { resumeText, jobRole, studentName, company },
                 history: [],
                 startTime: Date.now()
             });
 
             // Send initial greeting
-            const greeting = `Hello ${studentName}, I'm your AI interviewer for the ${jobRole} position. I've reviewed your resume. Shall we begin with a brief introduction?`;
+            const greeting = company
+                ? `Hello ${studentName}, I'm your AI interviewer. Today we'll practise an interview in the style of ${company.name}, for the ${jobRole} role. ${resumeText ? "I've read your resume. " : ''}To start, please introduce yourself.`
+                : `Hello ${studentName}, I'm your AI interviewer for the ${jobRole} position. I've reviewed your resume. Shall we begin with a brief introduction?`;
 
             // Add to history
             const session = sessions.get(socket.id);
@@ -89,7 +93,7 @@ module.exports = (io) => {
             const history = [...session.history];
 
             try {
-                const feedback = await scoreLiveInterview(history);
+                const feedback = await scoreLiveInterview(history, session.context);
                 socket.emit('interview_report', { duration, messageCount: history.length, feedback, history });
                 sessions.delete(socket.id);
             } catch (error) {
