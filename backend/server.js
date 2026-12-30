@@ -28,7 +28,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const initSocket = require('./controllers/socketController');
 
-const APP_VERSION = '1.8'; // Keep in step with frontend/src/pages/LiveInterview.jsx
+const APP_VERSION = '1.9'; // Keep in step with frontend/src/pages/LiveInterview.jsx
 
 const app = express();
 const httpServer = http.createServer(app);

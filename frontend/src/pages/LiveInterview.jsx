@@ -4,11 +4,12 @@ import io from 'socket.io-client';
 import axios from 'axios';
 import AIAvatar from '../components/AIAvatar';
 import db from '../utils/db';
+import { getSavedMic, saveMic } from '../utils/savedMic';
 
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
 // Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
-const APP_VERSION = '1.8';
+const APP_VERSION = '1.9';
 
 // People pause to think, so silence alone doesn't end an answer:
 const LISTENING_HINT_MS = 2500; // show "I'm listening"
@@ -64,6 +65,7 @@ const LiveInterview = () => {
     const speakingRef = useRef(false);
     const micOnRef = useRef(false);
     micOnRef.current = micOn;
+    const canSwapMicRef = useRef(true); // The chosen mic is also the Windows default one
     const mediaRequestRef = useRef(0); // Ignores camera/mic requests that a newer one replaced
     const joiningRef = useRef(false);
     const utteranceRef = useRef(null); // Chrome can drop onend if nothing holds the utterance
@@ -100,7 +102,13 @@ const LiveInterview = () => {
         // Plugging in or removing a headset
         const handleDeviceChange = async () => {
             await loadDevices();
-            if (streamRef.current && !getLiveMicTrack()) startMediaPreview('');
+            if (!streamRef.current) return;
+            if (!getLiveMicTrack()) return changeMic('');
+            // The earbuds used last time were just connected
+            const saved = getSavedMic();
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const isConnected = saved && devices.some(d => d.kind === 'audioinput' && d.deviceId === saved.deviceId);
+            if (isConnected && getLiveMicTrack()?.getSettings().deviceId !== saved.deviceId) changeMic(saved.deviceId);
         };
         navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
 
@@ -128,9 +136,12 @@ const LiveInterview = () => {
     const loadDevices = async () => {
         try {
             const devices = await navigator.mediaDevices.enumerateDevices();
-            setAudioDevices(devices.filter(device => device.kind === 'audioinput'));
+            const mics = devices.filter(device => device.kind === 'audioinput');
+            setAudioDevices(mics);
+            return mics;
         } catch (err) {
             console.error("Error enumerating devices:", err);
+            return [];
         }
     };
 
@@ -142,8 +153,35 @@ const LiveInterview = () => {
         }
     }, [isLobby, camOn]);
 
+    // Switch mic at any time, also during the interview
+    const changeMic = async (deviceId) => {
+        const isReady = await startMediaPreview(deviceId);
+        if (!isReady) return;
+        heardRef.current = false;
+        useMicTrackRef.current = true;
+        nudgesRef.current = 0;
+        recognitionRef.current?.abort(); // Restarts on the new mic if it was listening
+        if (answerRef.current) answerRef.current.lastSound = Date.now();
+        setHint('');
+    };
+
+    const pickMic = async (deviceId) => {
+        await changeMic(deviceId);
+        rememberMic();
+    };
+
+    const rememberMic = async () => {
+        const settings = getLiveMicTrack()?.getSettings();
+        if (!settings) return;
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        // "default" is only an alias, so save the real device behind it
+        const mic = devices.find(d => d.kind === 'audioinput' && d.groupId === settings.groupId
+            && !['default', 'communications'].includes(d.deviceId));
+        if (mic) saveMic(mic);
+    };
+
     // Returns true once the mic is live. The camera is optional.
-    const startMediaPreview = async (deviceId = selectedAudioDevice) => {
+    const startMediaPreview = async (deviceId = selectedAudioDevice || getSavedMic()?.deviceId) => {
         const requestId = ++mediaRequestRef.current;
         setMediaError(null); // Reset error
         try {
@@ -153,13 +191,23 @@ const LiveInterview = () => {
                 streamRef.current = null;
             }
 
-            const audio = deviceId ? { deviceId: { exact: deviceId } } : true;
+            const openStream = async (audio) => {
+                try {
+                    return await navigator.mediaDevices.getUserMedia({ video: true, audio });
+                } catch (err) {
+                    if (err.name === 'OverconstrainedError') throw err; // This mic is not connected
+                    console.warn("Camera and mic together failed, trying mic only:", err);
+                    return navigator.mediaDevices.getUserMedia({ audio });
+                }
+            };
             let stream;
+            let isMicMissing = false;
             try {
-                stream = await navigator.mediaDevices.getUserMedia({ video: true, audio });
+                stream = await openStream(deviceId ? { deviceId: { exact: deviceId } } : true);
             } catch (err) {
-                console.warn("Camera and mic together failed, trying mic only:", err);
-                stream = await navigator.mediaDevices.getUserMedia({ audio });
+                if (err.name !== 'OverconstrainedError') throw err;
+                isMicMissing = true;
+                stream = await openStream(true);
             }
             if (requestId !== mediaRequestRef.current) {
                 stream.getTracks().forEach(t => t.stop());
@@ -179,11 +227,19 @@ const LiveInterview = () => {
                 setMediaError("Your mic is on, but the camera could not start. Allow the camera from the icon next to the web address, or continue without it.");
             }
 
+            const micTrack = stream.getAudioTracks()[0];
+            const saved = getSavedMic();
+            if (isMicMissing && saved?.deviceId === deviceId) {
+                setMediaError(`Your last mic, ${saved.label}, is not connected. Now using ${micTrack.label}.`);
+            }
+
             // Setup Audio Visualization
             setupAudioVisualizer(stream);
 
-            setSelectedAudioDevice(stream.getAudioTracks()[0]?.getSettings().deviceId || '');
-            await loadDevices();
+            setSelectedAudioDevice(micTrack?.getSettings().deviceId || '');
+            const devices = await loadDevices();
+            const defaultMic = devices.find(d => d.deviceId === 'default');
+            canSwapMicRef.current = !defaultMic || defaultMic.groupId === micTrack?.getSettings().groupId;
             return true;
 
         } catch (err) {
@@ -270,9 +326,10 @@ const LiveInterview = () => {
         }
     };
 
-    // Until something is heard, take turns between the chosen mic and the Windows default one
+    // Until something is heard, take turns between Chrome's two ways to open the mic.
+    // The second one always uses the Windows default mic, so skip it if the user chose another mic.
     const tryOtherMic = () => {
-        if (!heardRef.current) useMicTrackRef.current = !useMicTrackRef.current;
+        if (!heardRef.current && canSwapMicRef.current) useMicTrackRef.current = !useMicTrackRef.current;
     };
 
     const startListening = () => {
@@ -319,7 +376,7 @@ const LiveInterview = () => {
         if (!getCaptions(answer)) {
             if (quietFor < NUDGE_MS) setHint("I'm listening, take your time...");
             else if (nudgesRef.current < MAX_NUDGES) nudge();
-            else setHint("I can't hear you. Check that your mic is not muted, then speak again.");
+            else setHint(`I can't hear you on ${getLiveMicTrack()?.label || 'this mic'}. Choose another mic at the top of your video.`);
             return;
         }
 
@@ -386,6 +443,7 @@ const LiveInterview = () => {
         recognition.onresult = (event) => {
             const text = event.results[0][0].transcript;
             heardRef.current = true;
+            rememberMic();
             setTestResult({ success: true, text: text });
             setIsTestingMic(false);
         };
@@ -591,6 +649,7 @@ const LiveInterview = () => {
                     .map(result => result[0].transcript.trim())
                     .join(' ');
                 captionErrorsRef.current = 0;
+                if (!heardRef.current) rememberMic();
                 heardRef.current = true;
                 answer.lastSound = Date.now();
                 answer.checked = false;
@@ -834,7 +893,7 @@ const LiveInterview = () => {
 
                             <select
                                 value={selectedAudioDevice}
-                                onChange={(e) => startMediaPreview(e.target.value)}
+                                onChange={(e) => pickMic(e.target.value)}
                                 className="w-full bg-white border border-gray-200 text-gray-900 text-sm rounded-lg p-2.5 focus:ring-primary focus:border-primary outline-none shadow-sm"
                             >
                                 {audioDevices.map((device, idx) => (
@@ -1004,6 +1063,23 @@ const LiveInterview = () => {
                             <p>Camera Off</p>
                         </div>
                     )}
+
+                    {/* The mic in use, so a wrong one is easy to notice and change */}
+                    <label className="absolute top-4 left-4 max-w-[70%] flex items-center gap-1 bg-black/60 backdrop-blur px-2 py-1 rounded-lg text-white text-xs z-10 border border-white/10">
+                        <span className="material-symbols-outlined !text-base">mic</span>
+                        <select
+                            value={selectedAudioDevice}
+                            onChange={(e) => pickMic(e.target.value)}
+                            aria-label="Microphone in use"
+                            className="min-w-0 truncate bg-transparent outline-none cursor-pointer"
+                        >
+                            {audioDevices.map((device, idx) => (
+                                <option key={device.deviceId} value={device.deviceId} className="text-gray-900">
+                                    {device.label || `Microphone ${idx + 1}`}
+                                </option>
+                            ))}
+                        </select>
+                    </label>
 
                     {/* Self View Label */}
                     <div className="absolute top-4 right-4 bg-black/60 backdrop-blur px-3 py-1 rounded-lg text-white text-xs z-10 font-bold tracking-wider border border-white/10">YOU</div>
