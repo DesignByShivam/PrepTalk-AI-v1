@@ -4,21 +4,19 @@ import io from 'socket.io-client';
 import axios from 'axios';
 import AIAvatar from '../components/AIAvatar';
 import db from '../utils/db';
-import { recordAnswer } from '../utils/answerRecorder';
-import { detectSpeech } from '../utils/speechDetector';
 
 const ENDPOINT = "http://localhost:5005"; // Adjust if deployed
 
 // Shown on the setup page, so it's clear which version is running. Keep in step with backend/server.js
-const APP_VERSION = '1.6';
+const APP_VERSION = '1.7';
 
 // People pause to think, so silence alone doesn't end an answer:
 const LISTENING_HINT_MS = 2500; // show "I'm listening"
-const CHECK_PAUSE_MS = 5500; // ask the AI if the answer sounds finished
-const MAX_PAUSE_MS = 12000; // move on even if it sounds unfinished
-// Voice needed before we treat sound as speech, so clicks and coughs don't count
-const MIN_VOICE_MS = 500;
-const TICK_MS = 100;
+const CHECK_PAUSE_MS = 5000; // ask the AI if the answer sounds finished
+const NUDGE_MS = 8000; // nothing said yet: ask "Are you there?" aloud
+const MAX_PAUSE_MS = 10000; // move on even if the answer sounds unfinished
+const MAX_NUDGES = 2; // per question
+const TICK_MS = 250;
 const MAX_CAPTION_ERRORS = 3;
 
 const LiveInterview = () => {
@@ -57,13 +55,11 @@ const LiveInterview = () => {
     const endingRef = useRef(false);
     const socketRef = useRef(null);
     const answerRef = useRef(null); // The answer being spoken now, or null
-    const submittingRef = useRef(null); // Promise while an answer is being transcribed and sent
     const lastQuestionRef = useRef('');
     const [hint, setHint] = useState(''); // Small message while the user pauses
-    const detectorRef = useRef(null); // Speech detector for the current mic, or null if unavailable
-    const speechChanceRef = useRef(0); // Highest speech probability since the last check
+    const nudgesRef = useRef(0); // "Are you there?" count for the current question
     const captionErrorsRef = useRef(0);
-    const captionsOnRef = useRef(true); // Off if Chrome's live captions fail; recording still works
+    const heardRef = useRef(false); // Speech has reached us at least once, so the mic choice works
     const speakingRef = useRef(false);
     const micOnRef = useRef(false);
     micOnRef.current = micOn;
@@ -111,7 +107,6 @@ const LiveInterview = () => {
             navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
             mediaRequestRef.current++;
             // Cleanup media on unmount
-            stopSpeechDetector();
             if (streamRef.current) {
                 streamRef.current.getTracks().forEach(t => t.stop());
                 streamRef.current = null;
@@ -184,7 +179,6 @@ const LiveInterview = () => {
 
             // Setup Audio Visualization
             setupAudioVisualizer(stream);
-            startSpeechDetector(stream);
 
             setSelectedAudioDevice(stream.getAudioTracks()[0]?.getSettings().deviceId || '');
             await loadDevices();
@@ -207,25 +201,6 @@ const LiveInterview = () => {
                 setMediaError(`Error accessing media: ${err.message}`);
             }
             return false;
-        }
-    };
-
-    const stopSpeechDetector = () => {
-        detectorRef.current?.stop();
-        detectorRef.current = null;
-    };
-
-    const startSpeechDetector = async (stream) => {
-        stopSpeechDetector();
-        try {
-            const detector = await detectSpeech(stream, (probability) => {
-                speechChanceRef.current = Math.max(speechChanceRef.current, probability);
-            });
-            // The user may have switched mics or left while it loaded
-            if (streamRef.current !== stream) return detector.stop();
-            detectorRef.current = detector;
-        } catch (err) {
-            console.error("Speech detector could not start, using simpler checks:", err);
         }
     };
 
@@ -290,126 +265,82 @@ const LiveInterview = () => {
         }
     };
 
+    // Until something is heard, take turns between the chosen mic and the Windows default one
+    const tryOtherMic = () => {
+        if (!heardRef.current) useMicTrackRef.current = !useMicTrackRef.current;
+    };
+
     const startListening = () => {
         if (!socketRef.current || !micOnRef.current || speakingRef.current || endingRef.current) return;
         if (!answerRef.current) beginAnswer();
         answerRef.current.lastSound = Date.now(); // Unmuting shouldn't count the muted time as a pause
-        speechChanceRef.current = 0;
         setHint('');
         setAiState('listening');
         startCaptions();
     };
 
     const startCaptions = () => {
-        if (!recognitionRef.current || !captionsOnRef.current || !answerRef.current) return;
-        if (!micOnRef.current || endingRef.current) return;
+        if (!recognitionRef.current || !answerRef.current) return;
+        if (!micOnRef.current || speakingRef.current || endingRef.current) return;
         startRecognition(recognitionRef.current);
     };
 
-    const getMicLevel = () => {
-        const analyser = analyserRef.current;
-        if (!analyser) return 0;
-        const data = new Uint8Array(analyser.frequencyBinCount);
-        analyser.getByteFrequencyData(data);
-        return data.reduce((sum, value) => sum + value, 0) / data.length;
-    };
-
-    // Records the whole answer. Chrome's captions stop at every short pause and miss words,
-    // so they are only shown live and used as a backup.
+    // An answer is built from Chrome's live subtitles. Chrome ends them at each short pause,
+    // so the text is collected across restarts until the user has really finished.
     const beginAnswer = () => {
-        audioContextRef.current?.resume();
-        const track = getLiveMicTrack();
         const answer = {
-            track,
-            recorder: recordAnswer(track),
-            recordingSince: Date.now(),
             savedCaptions: '',
             captions: '',
-            voiceMs: 0,
-            noiseLevel: 4,
             lastSound: Date.now(),
-            parts: [], // Promises of transcribed text, in order
-            unsentVoiceMs: 0, // Voice recorded since the last part
-            hasNewCaptions: false,
             checked: false // Already asked the AI about the current pause
         };
         answer.timer = setInterval(() => checkAnswer(answer), TICK_MS);
         answerRef.current = answer;
     };
 
+    const dropAnswer = () => {
+        clearInterval(answerRef.current?.timer);
+        answerRef.current = null;
+    };
+
     const getCaptions = (answer) => `${answer.savedCaptions} ${answer.captions}`.trim();
-    const hasSpeech = (answer) => answer.voiceMs >= MIN_VOICE_MS || getCaptions(answer).length > 0;
-    const hasUnsentSpeech = (answer) => answer.unsentVoiceMs >= 200 || answer.hasNewCaptions;
-
-    const markSound = (answer) => {
-        answer.lastSound = Date.now();
-        answer.checked = false;
-        setHint('Hearing you...');
-    };
-
-    const hasVoice = (answer) => {
-        if (detectorRef.current) {
-            const chance = speechChanceRef.current;
-            speechChanceRef.current = 0;
-            return chance > 0.6;
-        }
-        if (captionsOnRef.current) return false; // The captions show when the user speaks
-
-        // Last resort: louder than the room's background noise, which drops at once and rises slowly
-        const level = getMicLevel();
-        const isLoud = level > Math.max(12, answer.noiseLevel * 1.8);
-        answer.noiseLevel = Math.min(level, answer.noiseLevel * 1.01 + 0.02);
-        return isLoud;
-    };
 
     // Runs while the user answers. Decides when to wait, reassure, or move on
     const checkAnswer = (answer) => {
         if (!micOnRef.current) return;
-        const now = Date.now();
+        const quietFor = Date.now() - answer.lastSound;
+        if (quietFor < LISTENING_HINT_MS) return;
 
-        const isVoice = hasVoice(answer);
-        if (isVoice) {
-            answer.voiceMs += TICK_MS;
-            answer.unsentVoiceMs += TICK_MS;
-            markSound(answer);
+        if (!getCaptions(answer)) {
+            if (quietFor < NUDGE_MS) setHint("I'm listening, take your time...");
+            else if (nudgesRef.current < MAX_NUDGES) nudge();
+            else setHint("I can't hear you. Check that your mic is not muted, then speak again.");
             return;
         }
 
-        const quietFor = now - answer.lastSound;
-        if (quietFor >= LISTENING_HINT_MS) setHint("I'm listening, take your time...");
-
-        if (hasSpeech(answer)) {
-            if (quietFor >= MAX_PAUSE_MS) {
-                submitAnswer();
-            } else if (quietFor >= CHECK_PAUSE_MS && !answer.checked) {
-                answer.checked = true;
-                if (hasUnsentSpeech(answer)) checkIfFinished(answer);
-            }
-        } else if (now - answer.recordingSince > 15000) {
-            // Still thinking: don't keep recording the silence
-            answer.recorder?.split();
-            answer.recordingSince = now;
-            answer.voiceMs = 0;
-            answer.unsentVoiceMs = 0;
+        setHint("I'm listening, take your time...");
+        if (quietFor >= MAX_PAUSE_MS) {
+            submitAnswer();
+        } else if (quietFor >= CHECK_PAUSE_MS && !answer.checked) {
+            answer.checked = true;
+            checkIfFinished(answer);
         }
+    };
+
+    const nudge = () => {
+        nudgesRef.current++;
+        dropAnswer();
+        tryOtherMic();
+        speakResponse("Are you there? I'm listening, take your time.");
     };
 
     // The user paused for a while: does the answer sound complete, or are they still thinking?
     const checkIfFinished = async (answer) => {
         const pauseStart = answer.lastSound;
-        addPart(answer, answer.recorder?.split());
-        const text = await getAnswerText(answer);
-        if (answerRef.current !== answer) return;
-        if (!text) {
-            // It was only noise
-            Object.assign(answer, { voiceMs: answer.unsentVoiceMs, parts: [] });
-            return;
-        }
-
         let finished = true;
         try {
             const { data } = await axios.post(`${ENDPOINT}/api/answer-finished`,
-                { question: lastQuestionRef.current, answer: text }, { timeout: 8000 });
+                { question: lastQuestionRef.current, answer: getCaptions(answer) }, { timeout: 5000 });
             finished = data.finished;
         } catch (err) {
             console.error("Answer Check Error:", err);
@@ -420,66 +351,17 @@ const LiveInterview = () => {
         if (finished && stillQuiet && micOnRef.current) submitAnswer();
     };
 
-    // Sends recorded audio to the backend and keeps its text as the next part of the answer
-    const addPart = (answer, audioPromise) => {
-        answer.unsentVoiceMs = 0;
-        answer.hasNewCaptions = false;
-        answer.parts.push((async () => {
-            const audio = await audioPromise;
-            // A mic that was unplugged midway only recorded part of the answer
-            if (!audio || answer.track.readyState !== 'live') return null;
-            try {
-                const formData = new FormData();
-                formData.append('audio', audio, audio.type.includes('mp4') ? 'answer.mp4' : 'answer.webm');
-                formData.append('question', lastQuestionRef.current);
-                const { data } = await axios.post(`${ENDPOINT}/api/transcribe`, formData, { timeout: 20000 });
-                return data.text;
-            } catch (err) {
-                console.error("Transcription Error:", err);
-                return null;
-            }
-        })());
-    };
-
-    // The transcribed text, or Chrome's captions if any part could not be transcribed
-    const getAnswerText = async (answer) => {
-        const parts = await Promise.all(answer.parts);
-        const captions = getCaptions(answer);
-        answer.usedBackup = parts.includes(null);
-        if (answer.usedBackup) return captions || parts.filter(Boolean).join(' ');
-        return parts.filter(Boolean).join(' ') || captions;
-    };
-
     const submitAnswer = () => {
-        const answer = answerRef.current;
-        answerRef.current = null;
-        clearInterval(answer.timer);
+        const text = getCaptions(answerRef.current);
+        dropAnswer();
         recognitionRef.current?.abort();
         setHint('');
+        setCurrentTranscript('');
+        if (!text) return;
+
         setAiState('thinking');
-
-        const lastPart = answer.recorder?.stop();
-        if (hasSpeech(answer) && hasUnsentSpeech(answer)) addPart(answer, lastPart);
-
-        submittingRef.current = getAnswerText(answer).then((text) => {
-            submittingRef.current = null;
-            setCurrentTranscript('');
-            // Don't send empty or very short noise
-            if (text.trim().length > 1) {
-                socketRef.current?.emit('user_audio_text', { text });
-                setSubtitle({ text, type: 'user' }); // Show what the AI received until it replies
-                if (answer.usedBackup) setHint('Voice service problem: using backup captions, which are less accurate.');
-                return;
-            }
-            if (answer.usedBackup) setSubtitle({ text: 'Your answer could not be processed. Please say it again.', type: 'system' });
-            startListening();
-        });
-    };
-
-    // "Done answering" button: no need to wait for the pause
-    const handleDoneAnswering = () => {
-        if (answerRef.current && hasSpeech(answerRef.current)) submitAnswer();
-        else setHint("I haven't heard an answer yet. Please go ahead.");
+        setSubtitle({ text, type: 'user' }); // Show what the AI received until it replies
+        socketRef.current?.emit('user_audio_text', { text });
     };
 
     // Test Mic Function (Lobby)
@@ -492,19 +374,20 @@ const LiveInterview = () => {
         setTestResult(null);
 
         const recognition = new window.webkitSpeechRecognition();
-        recognition.lang = 'en-IN';
+        recognition.lang = 'en-US'; // Same settings as the interview
         recognition.continuous = false;
         recognition.interimResults = false;
 
         recognition.onresult = (event) => {
             const text = event.results[0][0].transcript;
+            heardRef.current = true;
             setTestResult({ success: true, text: text });
             setIsTestingMic(false);
         };
 
         recognition.onerror = (event) => {
             console.error("Speech Recognition Error:", event.error);
-            if (event.error === 'audio-capture') useMicTrackRef.current = false; // Next test uses the default mic
+            if (event.error === 'audio-capture' || event.error === 'no-speech') tryOtherMic(); // For the next test
             let errorMsg = "No speech detected.";
             if (event.error === 'not-allowed') errorMsg = "Microphone permission denied.";
             if (event.error === 'no-speech') errorMsg = "No audio detected. Check Input Connection.";
@@ -539,7 +422,7 @@ const LiveInterview = () => {
     };
 
     // End the session: stop talking and listening, then wait for the scored report
-    const endInterview = async () => {
+    const endInterview = () => {
         const activeSocket = socketRef.current;
         if (!activeSocket?.connected || endingRef.current) return;
         endingRef.current = true;
@@ -547,7 +430,6 @@ const LiveInterview = () => {
         speechSynthesis.cancel();
         // Include an answer the user was still giving
         if (answerRef.current) submitAnswer();
-        await submittingRef.current;
         activeSocket.emit('end_interview');
     };
 
@@ -604,6 +486,7 @@ const LiveInterview = () => {
             setAiState('speaking');
             setAiResponseText(data.text);
             lastQuestionRef.current = data.text;
+            nudgesRef.current = 0;
             setHint('');
             speakResponse(data.text);
         });
@@ -690,19 +573,22 @@ const LiveInterview = () => {
         const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (SpeechRecognition) {
             const recognition = new SpeechRecognition();
-            recognition.continuous = true; // Keep going through short pauses
+            // These settings heard a real user. Continuous 'en-IN' subtitles did not, so test on a laptop before changing them
+            recognition.continuous = false;
             recognition.interimResults = true;
-            recognition.lang = 'en-IN';
+            recognition.lang = 'en-US';
 
             recognition.onresult = (event) => {
                 const answer = answerRef.current;
-                if (!answer) return;
+                if (!answer || speakingRef.current) return;
                 answer.captions = Array.from(event.results)
                     .map(result => result[0].transcript.trim())
                     .join(' ');
                 captionErrorsRef.current = 0;
-                answer.hasNewCaptions = true;
-                markSound(answer);
+                heardRef.current = true;
+                answer.lastSound = Date.now();
+                answer.checked = false;
+                setHint('Hearing you...');
 
                 const text = getCaptions(answer);
                 setCurrentTranscript(text);
@@ -710,29 +596,39 @@ const LiveInterview = () => {
             };
 
             recognition.onerror = (event) => {
-                if (event.error === 'no-speech' || event.error === 'aborted') return;
+                if (event.error === 'aborted') return;
+                if (event.error === 'no-speech') return tryOtherMic();
                 console.error("Speech Recognition Error:", event.error);
-                if (event.error === 'audio-capture' && useMicTrackRef.current) {
-                    useMicTrackRef.current = false; // onend retries with the default mic
-                    return;
-                }
-                // Retry a few times. The recording captures the answer even without captions
+                if (event.error === 'audio-capture' && !heardRef.current) tryOtherMic();
+
                 captionErrorsRef.current++;
-                if (event.error === 'not-allowed' || captionErrorsRef.current >= MAX_CAPTION_ERRORS) {
-                    captionsOnRef.current = false;
-                }
+                if (event.error !== 'not-allowed' && captionErrorsRef.current < MAX_CAPTION_ERRORS) return; // onend retries
+
+                // Say what is wrong instead of appearing to listen
+                const messages = {
+                    'not-allowed': 'Chrome is blocking the microphone. Allow it from the icon next to the web address, then press the mic button.',
+                    'audio-capture': 'No microphone found. Connect one, then press the mic button.',
+                    'network': 'Chrome could not reach its speech service. Check your internet, then press the mic button.'
+                };
+                micOnRef.current = false;
+                setMicOn(false);
+                setAiState('idle');
+                setHint('');
+                setSubtitle({ text: messages[event.error] || `Speech recognition failed (${event.error}). Press the mic button to try again.`, type: 'system' });
             };
 
             recognition.onend = () => {
-                // Chrome ends captions now and then: keep the text so far and carry on
+                // Chrome ends the subtitles at each short pause: keep the text so far and carry on
                 const answer = answerRef.current;
                 if (!answer) return;
                 answer.savedCaptions = getCaptions(answer);
                 answer.captions = '';
-                setTimeout(startCaptions, 250);
+                setTimeout(startCaptions, captionErrorsRef.current > 0 ? 1000 : 50);
             };
 
             recognitionRef.current = recognition;
+        } else {
+            setSubtitle({ text: 'This browser cannot turn speech into text. Please use Google Chrome.', type: 'system' });
         }
 
         // Leaving the page: stop talking, listening and the session
@@ -745,11 +641,7 @@ const LiveInterview = () => {
                 recognitionRef.current.abort();
                 recognitionRef.current = null;
             }
-            if (answerRef.current) {
-                clearInterval(answerRef.current.timer);
-                answerRef.current.recorder?.stop();
-                answerRef.current = null;
-            }
+            dropAnswer();
             socketRef.current = null;
             socket?.off('disconnect');
             socket?.disconnect();
@@ -775,6 +667,7 @@ const LiveInterview = () => {
             streamRef.current.getAudioTracks().forEach(t => t.enabled = true);
             setMicOn(true);
             micOnRef.current = true;
+            captionErrorsRef.current = 0;
             setSubtitle({ text: 'Microphone Active', type: 'system' });
             setTimeout(() => setSubtitle({ text: '', type: '' }), 2000);
 
@@ -1072,7 +965,8 @@ const LiveInterview = () => {
                             {/* Subtitles Container */}
                             <div className={`p-4 rounded-xl backdrop-blur-xl border border-white/40 shadow-xl transition-all duration-300 ${subtitle.type === 'ai' ? 'bg-blue-600/90 self-start text-left text-white' : subtitle.type === 'user' ? 'bg-gray-100/90 self-end text-right text-gray-800' : subtitle.type === 'system' ? 'bg-red-100 self-center text-center text-red-600' : 'opacity-0'}`}>
                                 <p className="font-medium leading-relaxed">
-                                    {subtitle.text || aiResponseText || currentTranscript}
+                                    {/* Long answers: show the latest words, the full text is still sent */}
+                                    {subtitle.type === 'user' && subtitle.text.length > 220 ? `...${subtitle.text.slice(-220)}` : subtitle.text || aiResponseText || currentTranscript}
                                 </p>
                             </div>
                         </div>
@@ -1173,16 +1067,6 @@ const LiveInterview = () => {
                 >
                     <span className="material-symbols-outlined !text-2xl">{isScreenSharing ? 'stop_screen_share' : 'screen_share'}</span>
                 </button>
-
-                {aiState === 'listening' && (
-                    <button
-                        onClick={handleDoneAnswering}
-                        className="absolute left-8 md:px-6 md:py-3 px-4 py-2 rounded-xl bg-primary/10 text-primary hover:bg-primary/20 border border-primary/20 transition-all font-bold flex items-center gap-2"
-                    >
-                        <span className="material-symbols-outlined">check</span>
-                        <span className="hidden md:inline">Done Answering</span>
-                    </button>
-                )}
 
                 {/* Explicit End Button at Bottom Right */}
                 <button

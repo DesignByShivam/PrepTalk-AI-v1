@@ -1,6 +1,6 @@
 const Groq = require("groq-sdk");
 require('dotenv').config();
-const { TEXT_MODEL, SPEECH_MODEL } = require('./models');
+const { TEXT_MODEL } = require('./models');
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
@@ -113,31 +113,6 @@ async function decodeResume(resumeText, targetRole) {
             assessment: `AI Service unavailable: ${error.message}`
         };
     }
-}
-
-/**
- * Turns a recorded interview answer into text
- * @param {Buffer} audio
- * @param {string} filename - Its extension tells Groq the audio format
- * @param {string} question - What the interviewer asked. Helps with names and job terms
- * @returns {Promise<string>} Empty if there was no speech
- */
-async function transcribeAnswer(audio, filename, question) {
-    const transcription = await groq.audio.transcriptions.create({
-        file: await Groq.toFile(audio, filename),
-        model: SPEECH_MODEL,
-        language: 'en',
-        prompt: (question || '').slice(0, 600),
-        response_format: 'verbose_json'
-    });
-
-    // The model can invent words for silence, so drop the parts it doubts were speech
-    if (!Array.isArray(transcription.segments)) return (transcription.text || '').trim();
-    return transcription.segments
-        .filter(segment => !(segment.no_speech_prob > 0.6 && segment.avg_logprob < -0.5))
-        .map(segment => segment.text.trim())
-        .join(' ')
-        .trim();
 }
 
 /**
@@ -432,4 +407,4 @@ async function analyzeScreenContent(imageBase64) {
     }
 }
 
-module.exports = { decodeResume, isAnswerFinished, transcribeAnswer, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };
+module.exports = { decodeResume, isAnswerFinished, reviewResume, analyzeInterview, scoreLiveInterview, generateLiveResponse, analyzeScreenContent };
