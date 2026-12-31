@@ -14,6 +14,7 @@ import AboutUs from './pages/AboutUs'
 
 import Navbar from './components/Navbar'
 import Footer from './components/Footer'
+import ServerStatus from './components/ServerStatus'
 import ProtectedRoute from './components/ProtectedRoute'
 import db from './utils/db'
 import { wakeBackend } from './utils/api'
@@ -112,6 +113,7 @@ function App() {
                 />
             </Routes>
             <Footer />
+            <ServerStatus />
         </Router>
     )
 }

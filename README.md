@@ -136,7 +136,7 @@ render.yaml             Backend hosting settings
 ## Known limits
 
 - The live site uses free plans, so it allows about 90 interview minutes a day in total.
-- The backend sleeps after 15 quiet minutes. The next visitor may wait about a minute.
+- The backend sleeps after 15 quiet minutes. The next visitor may wait about a minute, and the website shows a message meanwhile.
 - Voice is tested in Chrome on a computer. Other browsers may not show live subtitles.
 - The tone and expression notes in the report are guesses from your words. The app does not analyze your camera video.
 
